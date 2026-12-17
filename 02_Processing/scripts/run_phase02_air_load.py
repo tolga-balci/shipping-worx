@@ -12,7 +12,8 @@ Responsibility: loads one explicit phase1_output/ Air .xlsx directly into
      no changes).
   2. The same data-freshness safeguard on source_manifest_timestamp,
      same two-tier floor design (fact table MAX, backed by
-     metadata.etl_files MAX for shipment_type='air').
+     metadata.etl_files MAX for shipment_type='air'), compared by
+     calendar day: same-day loads and re-runs are allowed (ADR 021).
 
 ONE SCRIPT, NOT TWO, unlike Ocean's split-then-load pair: Air has no
 container-split concept (AIR_EXPECTED_COLUMNS carries no container
@@ -201,10 +202,12 @@ def check_freshness(cur, incoming_max_ts) -> None:
     candidates = [ts for ts in (primary_floor, secondary_floor) if ts is not None]
     floor = max(candidates) if candidates else None
 
-    if floor is not None and incoming_max_ts < floor:
+    # By calendar day: same-day loads and re-runs are always allowed,
+    # whatever their time of day (ADR 021).
+    if floor is not None and incoming_max_ts.date() < floor.date():
         raise StaleLoadError(
             f"Refusing to load into {TABLE}: incoming file's newest "
-            f"source_manifest_timestamp ({incoming_max_ts}) is older than "
+            f"source_manifest_timestamp ({incoming_max_ts}) is from an earlier day than "
             f"the current floor ({floor}). This needs a human decision, "
             f"not this script overriding the safeguard."
         )
