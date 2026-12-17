@@ -1,120 +1,92 @@
 # Shipping-Worx Data Platform
 
-Shipping-Worx is a two-phase Python ETL pipeline that transforms inconsistent ERP Excel exports (Air & Ocean shipments) into clean, obfuscated, analytics-ready data — currently landing in PostgreSQL dimension tables, with a fact-table layer and Power BI reporting layer both planned but not yet built.
+Shipping-Worx is a Python and PostgreSQL pipeline that turns inconsistent ERP Excel exports of ocean and air freight into validated, obfuscated, analytics-ready data for a Power BI reporting layer.
 
-## 🎯 Objective
+Progress is tracked in the public [project board](https://github.com/users/tolga-balci/projects/2).
 
-- Ingest ERP shipment data (Air & Ocean) from inconsistent Excel exports
-- Enforce strict data-quality rules via a conversion-table validation gate
-- Apply deterministic obfuscation, anonymizing real company/carrier/staff identities while preserving relationships
-- Land validated, obfuscated data in PostgreSQL for reporting and analysis
+## 🏭 Factory Engineered, Not Vibe-Coded
+
+This is a Factory Engineered project. AI tools are used in the work, inside a defined process where a human owns the design and approves what ships:
+
+- **Decisions are written down first.** Significant design choices are recorded as numbered [Architecture Decision Records](07_Documentation/Architecture/), including the alternatives that were rejected and the revisions made after real edge cases.
+- **Quality gates are in the code.** An unmapped value, a schema change in the source or a missing container type stops the run.
+- **Changes are verified against real data.** A change is run on a copy of the actual source files before it is accepted.
+- **Database changes are reviewed by a human.** Schema and reference-data changes are written as scripts, checked, and run and committed by the project owner.
+- **Work is traceable.** Features, defects and open items are tracked as tickets and shown on the project board, including the things that went wrong.
 
 ## 🧠 Core Design Philosophy
 
-### ✅ Fail-Fast, Fix-at-the-Source
-
 > No value enters the database unless it resolves against a known conversion table.
 
-- Obfuscation is the **primary validation gate** — an unmapped value stops the run immediately
-- Every correction made in this project's history has been a fix to the source data or a conversion table, followed by a re-run — never a direct edit to output or the database
-- Deterministic and repeatable: the same source data always produces the same result
+- Obfuscation is the **primary validation gate**: an unmapped value stops the run
+- Fail fast, fix at the source (the data or a conversion table), re-run
+- Deterministic and repeatable, with stable identifiers across runs
 
-## 🔄 Data Pipeline (as actually built)
+## 🔄 Data Pipeline
 
 ```
-Excel File (Air / Ocean)
+ERP Excel exports (Ocean / Air)
   ↓
-Phase 0 — Sweep, parse, reconstruct headers, consolidate
+Phase 0   Sweep, parse, reconstruct headers, deduplicate, consolidate
   ↓
-Phase 1 — Obfuscate, validate, generate shipment_id, resolve container types
+Phase 1   Validate, obfuscate, resolve container types, generate shipment_id
+  ↓         🚨 unmapped value or failed check → hard stop
+Phase 2   FCL/LCL split (ocean), load into PostgreSQL fact tables
   ↓
-🚨 Any unmapped value → hard fail, no partial output
-  ↓
-PostgreSQL — core.* (dimension tables, active) → fact.* (planned)
+Power BI  Reporting layer (planned)
 ```
 
-There is no intermediate database staging step — all transformation happens in Python before anything reaches PostgreSQL.
+All transformation happens in Python before anything reaches PostgreSQL.
 
 ## 🧱 Data Architecture
 
-### Schemas
+| Schema | Purpose |
+|--|--|
+| `core` | Dimension and reference tables: shipper, consignee, carrier, staff, location, cargo status, job type, branch, container type |
+| `fact` | Shipment facts: ocean FCL, ocean LCL, air |
+| `history` | Read-only historical dataset |
+| `metadata` | ETL run tracking |
 
-| Schema | Status | Purpose |
-|--|--|--|
-| `core` | Active | Dimension/reference tables — shipper, consignee, carrier, staff, location, cargo status, job type, branch, container type |
-| `history` | Active | `shipments_archive` — read-only historical dataset |
-| `metadata` | Exists, empty | Kept for a possible future capability (DB-level ETL run tracking) |
-| `fact` | Planned | One table per transport mode (`fact.ocean_shipments`, `fact.air_shipments`) — DDL not yet written |
-
-An earlier design (May 2026) also specified `raw`/`stg` staging schemas; they were never populated by the real pipeline and were formally dropped in September 2026 once that was confirmed.
+An earlier design specified `raw` and `stg` staging schemas. They were never populated and were dropped in September 2026 (see ADR 007).
 
 ## 🔑 Data Model
 
-### Key identifier: `shipment_id`
+The source identifiers `cargo_id` and `position_id` reset every year, so neither is safe as a key. `shipment_id` is a derived 14-digit key:
 
-The raw business identifiers (`cargo_id`/`position_id`) reset to 1 every year, so neither is safe as a key alone — and empirically, the same `cargo_id` can have multiple `position_id`s. `shipment_id` is a derived 14-digit key (`year(booking_date) × 10¹⁰ + cargo_id × 10⁵ + position_id`), computed in Python during obfuscation rather than by the database, so its generation rule can change without a schema migration. See the Architecture ADRs for the full design and the real edge cases (delayed shipments crossing a year boundary, a narrow residual collision window) that shaped it.
+```
+year(booking_date) × 10¹⁰ + cargo_id × 10⁵ + position_id
+```
 
-### Relationships
-
-All joins use ID-based fields (`shipper_id`, `consignee_id`, `carrier_code`, `container_type_code`, etc.) — never a display/name field.
+[ADR 016](07_Documentation/Architecture/ADR%20016%20-%20Fact%20Table%20Derived%20Columns.md) covers the design and the edge cases behind it. All joins use ID fields, never display names.
 
 ## 🔒 Data Governance
 
-### Obfuscation
-
-- Sensitive fields (company names, staff, vessel names, etc.) are replaced via conversion tables — real identities never enter the system
-- A conversion table gap is a hard stop, not a silent skip
-
-### Validation
-
-The pipeline stops immediately on:
-- A value with no entry in its conversion table
-- A missing required column
-- An invalid or unparseable date
-- (For `shipment_id` specifically) a null year source, or a business identifier reaching its digit ceiling
-
-## 📊 Historical Data
-
-`history.shipments_archive` — read-only, frozen, no constraints or updates; used for reporting and comparison.
+- Company, staff and vessel names, among other fields, are replaced through conversion tables before data reaches the database
+- Source files, conversion tables and pipeline outputs are private and not part of this repository, so the pipeline cannot be run from a clone alone
+- Publication rules are recorded in [ADR 018](07_Documentation/Architecture/ADR%20018%20-%20Publication%20Rules%20and%20Private%20Business%20Filter%20Table.md)
 
 ## 📂 Repository Structure
 
 ```
-01_Ingestion/      → File intake (per mode, incoming/processed/failed)
-02_Processing/     → All Python (scripts/), conversion tables (obfuscation/), phase outputs, logs
-03_Database/       → Schema, views, procedures, validation, indexes
-06_Datasets/       → Master conversion-table copies + supporting reference data
-07_Documentation/  → Architecture Decision Records (ADRs)
-08_Project_Control → Dated project-update notes
-99_Archive/        → Superseded/retired files
+02_Processing/scripts/     Pipeline code and tests
+03_Database/Schema/        DDL
+03_Database/Procedures/    Onboarding checklist and reference-data scripts
+06_Datasets/Source Files/  Public reference data (ISO 6346 container types)
+07_Documentation/          Architecture Decision Records, data dictionary
+09_Portfolio_Output/       Case studies
+AGENTS.md                  Technical guide to the codebase
 ```
 
-## 📌 Key Architectural Decisions
+## 📌 Where to Start Reading
 
-See [07_Documentation/Architecture/](07_Documentation/Architecture/) — 16+ ADRs as of September 2026. A few worth reading first if you're new to this project:
+- [ADR 015](07_Documentation/Architecture/ADR%20015%20-%20Project%20Phase%20Definitions.md): what each phase means
+- [ADR 007](07_Documentation/Architecture/ADR%20007%20-%20Layered%20Data%20Architecture.md): the original layered design, and why it was superseded
+- [ADR 014](07_Documentation/Architecture/ADR%20014%20-%20Shipper%20Consignee%20Terminology%20and%20Schema%20Rename.md): the shipper/consignee terminology rename
+- [ADR 019](07_Documentation/Architecture/ADR%20019%20-%20Hard%20Stop%20On%20Missing%20Container%20Type.md): how a data-quality warning became a hard stop
 
-- **ADR 003** — Type 1 latest-only model for `core.shipments`
-- **ADR 007** — the original layered `raw → stg → core → history` design, now marked Superseded once it was confirmed `raw`/`stg` were never actually used
-- **ADR 014** — the shipper/consignee terminology rename
-- **ADR 016** — `shipment_id`'s full design, revised twice as real edge cases were found; the revision history is as informative as the current state
+## 📈 Status (December 2026)
 
----
-
-## 📈 Current Status (as of September 2026)
-
-- ✅ Phase 0 (consolidation) and Phase 1 (obfuscation) both fully built and running against real production data, for both Ocean and Air
-- ✅ `shipment_id` generation designed, built, and verified in production
-- ✅ Container-type resolution (business term → real ISO 6346 code) built and verified in production, including a real business-confirmed imputation rule
-- ✅ `core.*` dimension tables populated and in active use
-- ✅ Original `raw`/`stg` staging schemas confirmed unused and formally retired
-- 🔄 Fact table (`fact.ocean_shipments`/`fact.air_shipments`) — design settled (types, FKs, generated columns), DDL not yet written
-- 🔄 Load step (Phase 0/1 output → `fact.*`) — not yet built
-- 🔄 Power BI reporting layer — not started
-
----
-
-## 🚀 Next Steps
-
-- Write and run the `fact.ocean_shipments`/`fact.air_shipments` DDL
-- Build the load step, including the collision-safety check documented in ADR 016
-- Build out Power BI reporting against the fact tables once populated
+- ✅ Phase 0 and Phase 1 complete for ocean and air, running against current production exports
+- ✅ Fact tables created; loaders built for ocean (FCL, LCL) and air
+- 🔄 Phase 2 hardening before the next full load
+- ⏳ Power BI reporting layer
