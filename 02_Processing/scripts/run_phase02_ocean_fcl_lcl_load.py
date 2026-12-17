@@ -35,10 +35,13 @@ Responsibility: loads one explicit phase2_output/ FCL/LCL CSV pair into
      staleness tracking would add real complexity for a scenario that
      was never raised as a live concern -- not built here.
 
-FCL and LCL load inside ONE transaction -- both come from the same
-Phase 1 source file, split together, so loading one half without the
-other would leave a shipment's data inconsistently split. Either both
-commit or neither does.
+FCL and LCL load inside ONE transaction, and a shipment is replaced
+across BOTH tables (ADR 020): every shipment_id present in either file
+is deleted from both tables before the new rows are inserted. A shipment
+can change load type between exports, and a mixed shipment (whole
+containers plus a part container) legitimately has rows in both, so
+neither table can be replaced on its own. All checks on both files run
+before the first DELETE. Either everything commits or nothing does.
 
 THIS SCRIPT ONLY LOADS. It never picks a file for you -- both
 --fcl-file and --lcl-file are required, explicit arguments (never a
@@ -235,74 +238,96 @@ def check_freshness(cur, table: str, shipment_type: str, incoming_max_ts) -> Non
         )
 
 
-def check_collisions(cur, table: str, df: pd.DataFrame) -> None:
+def check_collisions(cur, frames: list[pd.DataFrame]) -> None:
     """
-    Runs shipment_load_helpers.check_shipment_load_safety() once per
-    unique shipment_id in the incoming file -- BEFORE any write to this
-    table. Any COLLISION halts the whole run immediately (raises, does
-    not continue to check the rest), matching the helper's own "hard
-    stop, do not write" contract from ADR 016.
+    Raises CollisionError if any incoming shipment_id stands for more than
+    one (cargo_id, position_id) -- either within the two incoming files, or
+    between a file and a row already stored in EITHER fact table. Runs
+    before any write, per ADR 016's "hard stop, do not write" contract.
+
+    Both tables are checked for every id, not just the table the row is
+    headed for: the replace step deletes the id from both, so a collision
+    hiding in the other table would otherwise be deleted silently.
     """
-    unique_shipments = df.drop_duplicates(subset=["shipment_id"])[
-        ["shipment_id", "cargo_id", "position_id"]
-    ]
-    for _, row in unique_shipments.iterrows():
-        decision = check_shipment_load_safety(
-            cur, table, int(row["shipment_id"]), int(row["cargo_id"]), int(row["position_id"])
+    identity = ["shipment_id", "cargo_id", "position_id"]
+    incoming = pd.concat([df[identity] for df in frames]).drop_duplicates().astype(int)
+
+    clashing = incoming[incoming.duplicated(subset=["shipment_id"], keep=False)]
+    if not clashing.empty:
+        raise CollisionError(
+            "ADR 016 shipment_id collision inside the incoming files: one "
+            "shipment_id with different (cargo_id, position_id) pairs:\n"
+            f"{clashing.sort_values(identity).to_string(index=False)}"
         )
-        if decision == LoadDecision.COLLISION:
-            raise CollisionError(
-                f"ADR 016 shipment_id collision in {table}: shipment_id "
-                f"{row['shipment_id']} already exists with a DIFFERENT "
-                f"(cargo_id, position_id) than this file's "
-                f"({row['cargo_id']}, {row['position_id']}). Halting -- "
-                f"this needs human investigation (see ADR 016's Collision "
-                f"resolution mechanism), never an automatic overwrite."
+
+    for shipment_id, cargo_id, position_id in incoming.itertuples(index=False):
+        for table in (FCL_TABLE, LCL_TABLE):
+            decision = check_shipment_load_safety(
+                cur, table, int(shipment_id), int(cargo_id), int(position_id)
             )
+            if decision == LoadDecision.COLLISION:
+                raise CollisionError(
+                    f"ADR 016 shipment_id collision in {table}: shipment_id "
+                    f"{shipment_id} already exists with a DIFFERENT "
+                    f"(cargo_id, position_id) than the incoming "
+                    f"({cargo_id}, {position_id}). Halting -- this needs human "
+                    f"investigation (see ADR 016's Collision resolution "
+                    f"mechanism), never an automatic overwrite."
+                )
 
 
-def load_table(
-    cur,
-    csv_path: Path,
-    table: str,
-    columns: list[str],
-    column_types: dict,
-    shipment_type: str,
-    run_id: int,
-) -> int:
-    df = read_csv(csv_path)
-
-    incoming_max_ts = pd.to_datetime(df["source_manifest_timestamp"]).max()
-    check_freshness(cur, table, shipment_type, incoming_max_ts)
-    check_collisions(cur, table, df)
-
-    shipment_ids = df["shipment_id"].astype(int).unique().tolist()
-
-    cur.execute(f"DELETE FROM {table} WHERE shipment_id = ANY(%s)", (shipment_ids,))
-    deleted = cur.rowcount
-
-    rows = [
-        tuple(clean_cell(row[col], column_types[col]) for col in columns)
-        for _, row in df.iterrows()
+def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int) -> None:
+    """
+    Loads one FCL/LCL file pair, replacing each shipment across both
+    tables (ADR 020). The order matters: every check first, then every
+    delete, then every insert. The caller owns the transaction.
+    """
+    targets = [
+        (fcl_path, FCL_TABLE, FCL_COLUMNS, FCL_COLUMN_TYPES, "ocean_fcl"),
+        (lcl_path, LCL_TABLE, LCL_COLUMNS, LCL_COLUMN_TYPES, "ocean_lcl"),
     ]
-    col_list = ", ".join(columns)
-    execute_values(
-        cur, f"INSERT INTO {table} ({col_list}) VALUES %s", rows
-    )
+    frames = [read_csv(path) for path, *_ in targets]
 
-    cur.execute(
-        "INSERT INTO metadata.etl_files "
-        "(run_id, file_name, file_datetime, shipment_type, status, row_count, processed_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, now())",
-        (run_id, csv_path.name, incoming_max_ts, shipment_type, "success", len(df)),
-    )
+    # 1. Checks -- nothing has been written yet.
+    max_timestamps = []
+    for df, (_, table, _, _, shipment_type) in zip(frames, targets):
+        incoming_max_ts = pd.to_datetime(df["source_manifest_timestamp"]).max()
+        check_freshness(cur, table, shipment_type, incoming_max_ts)
+        max_timestamps.append(incoming_max_ts)
+    check_collisions(cur, frames)
 
-    print(
-        f"{table}: deleted {deleted} existing row(s) for "
-        f"{len(shipment_ids)} shipment_id(s), inserted {len(rows)} row(s) "
-        f"from {csv_path.name}."
+    # 2. Delete the union of both files' shipment_ids from both tables.
+    shipment_ids = sorted(
+        {int(i) for df in frames for i in df["shipment_id"].unique()}
     )
-    return len(rows)
+    deleted = {}
+    for _, table, *_ in targets:
+        cur.execute(f"DELETE FROM {table} WHERE shipment_id = ANY(%s)", (shipment_ids,))
+        deleted[table] = cur.rowcount
+
+    # 3. Insert each file into its own table.
+    for df, incoming_max_ts, (path, table, columns, column_types, shipment_type) in zip(
+        frames, max_timestamps, targets
+    ):
+        rows = [
+            tuple(clean_cell(row[col], column_types[col]) for col in columns)
+            for _, row in df.iterrows()
+        ]
+        col_list = ", ".join(columns)
+        execute_values(cur, f"INSERT INTO {table} ({col_list}) VALUES %s", rows)
+
+        cur.execute(
+            "INSERT INTO metadata.etl_files "
+            "(run_id, file_name, file_datetime, shipment_type, status, row_count, processed_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, now())",
+            (run_id, path.name, incoming_max_ts, shipment_type, "success", len(df)),
+        )
+
+        print(
+            f"{table}: deleted {deleted[table]} existing row(s) for "
+            f"{len(shipment_ids)} shipment_id(s) across both files, "
+            f"inserted {len(rows)} row(s) from {path.name}."
+        )
 
 
 def main() -> None:
@@ -329,8 +354,7 @@ def main() -> None:
     conn.commit()
 
     try:
-        load_table(cur, args.fcl_file, FCL_TABLE, FCL_COLUMNS, FCL_COLUMN_TYPES, "ocean_fcl", run_id)
-        load_table(cur, args.lcl_file, LCL_TABLE, LCL_COLUMNS, LCL_COLUMN_TYPES, "ocean_lcl", run_id)
+        load_pair(cur, args.fcl_file, args.lcl_file, run_id)
 
         cur.execute(
             "UPDATE metadata.etl_runs SET run_end_ts = now(), status = 'success' "

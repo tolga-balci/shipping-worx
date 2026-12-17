@@ -1,0 +1,196 @@
+"""
+File: test_ocean_load_replace.py
+
+End-to-end scenarios for how run_phase02_ocean_fcl_lcl_load.py replaces a
+shipment across the FCL and LCL fact tables (ADR 020).
+
+The real loader is run, unmodified, against a throwaway PostgreSQL cluster
+that this script creates in a temporary directory and deletes afterwards.
+It never connects to shipping_worx: the loader is copied into the temporary
+directory (so no project .env is found) and receives every DB_* variable
+explicitly.
+
+Needs PostgreSQL's initdb and pg_ctl on PATH.
+Run: python3 test_ocean_load_replace.py
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import psycopg2
+
+SCRIPTS = Path(__file__).resolve().parent
+FCL, LCL = "fact.ocean_fcl_shipments", "fact.ocean_lcl_shipments"
+
+INT_COLUMNS = [
+    "cargo_id", "position_id", "job_type_id", "account_manager_id", "support_manager_id",
+    "company_to_invoice_id", "shipper_id", "customer_id", "consignee_id", "feeder_load_port",
+    "discharge_port", "final_destination", "status_code_id", "transshipment_port",
+    "shipment_id", "container_code",
+]
+TEXT_COLUMNS = [
+    "operations_group_code", "operations_branch_code", "mother_carrier_code",
+    "mother_vessel_name", "mother_voyage_no", "shipment_key", "load_port_agent_code",
+    "discharge_port_agent_code", "master_bl_no", "container_type",
+]
+TIME_COLUMNS = ["booking_date", "feeder_sail_date", "source_manifest_timestamp"]
+
+# Three synthetic shipments: (shipment_id, cargo_id, position_id)
+A = (20260000100001, 1, 1)
+B = (20260000200002, 2, 2)
+BYSTANDER = (20260000900009, 9, 9)
+
+OLD, NEW = "2026-01-01 07:00:00", "2026-02-01 07:00:00"
+
+
+def frame(shipments, table, timestamp=NEW):
+    """A loader input frame with one row per shipment, filled with dummy values."""
+    rows = []
+    for shipment_id, cargo_id, position_id in shipments:
+        row = {c: 1 for c in INT_COLUMNS}
+        row.update({c: "x" for c in TEXT_COLUMNS})
+        row.update({c: timestamp for c in TIME_COLUMNS})
+        row.update(shipment_id=shipment_id, cargo_id=cargo_id, position_id=position_id)
+        row["container_count"] = 1 if table == FCL else 0.5
+        if table == LCL:
+            row["shipment_volume_cbm"] = 12.5
+        rows.append(row)
+    columns = INT_COLUMNS + TEXT_COLUMNS + TIME_COLUMNS + ["container_count"]
+    if table == LCL:
+        columns.append("shipment_volume_cbm")
+    return pd.DataFrame(rows, columns=columns)
+
+
+def schema_sql():
+    def table(name, count_type, extra=""):
+        cols = [f"{c} bigint" for c in INT_COLUMNS]
+        cols += [f"{c} text" for c in TEXT_COLUMNS]
+        cols += [f"{c} timestamp" for c in TIME_COLUMNS]
+        cols.append(f"container_count {count_type}")
+        return f"CREATE TABLE {name} ({', '.join(cols)}{extra});"
+
+    return f"""
+        CREATE SCHEMA fact;
+        CREATE SCHEMA metadata;
+        {table(FCL, "integer")}
+        {table(LCL, "numeric", ", shipment_volume_cbm numeric")}
+        CREATE TABLE metadata.etl_runs (
+            run_id serial PRIMARY KEY, initiated_by text, notes text,
+            status text DEFAULT 'running', run_end_ts timestamp);
+        CREATE TABLE metadata.etl_files (
+            run_id integer, file_name text, file_datetime timestamp, shipment_type text,
+            status text, row_count integer, processed_at timestamp);
+    """
+
+
+class Harness:
+    def __init__(self, workdir: Path):
+        self.workdir = workdir
+        self.data = workdir / "pgdata"
+        subprocess.run(["initdb", "-D", str(self.data), "-A", "trust", "-U", "tester", "-E", "UTF8"],
+                       check=True, capture_output=True)
+        subprocess.run(["pg_ctl", "-D", str(self.data), "-w", "-l", str(workdir / "pg.log"),
+                        "-o", f"-k {workdir} -c listen_addresses=''", "start"],
+                       check=True, capture_output=True)
+        self.conn = psycopg2.connect(host=str(workdir), dbname="postgres", user="tester")
+        self.conn.autocommit = True
+        self.cur = self.conn.cursor()
+        self.cur.execute(schema_sql())
+        for name in ("run_phase02_ocean_fcl_lcl_load.py", "shipment_load_helpers.py"):
+            shutil.copy(SCRIPTS / name, workdir / name)
+
+    def stop(self):
+        self.conn.close()
+        subprocess.run(["pg_ctl", "-D", str(self.data), "-m", "fast", "-w", "stop"], capture_output=True)
+
+    def seed(self, fcl=(), lcl=()):
+        self.cur.execute(f"TRUNCATE {FCL}, {LCL}, metadata.etl_files, metadata.etl_runs")
+        for table, shipments in ((FCL, fcl), (LCL, lcl)):
+            df = frame(shipments, table, OLD)
+            for row in df.astype(object).itertuples(index=False):
+                marks = ", ".join(["%s"] * len(df.columns))
+                self.cur.execute(f"INSERT INTO {table} ({', '.join(df.columns)}) VALUES ({marks})", tuple(row))
+
+    def load(self, fcl=(), lcl=(), fcl_ts=NEW, lcl_ts=NEW):
+        paths = {}
+        for key, table, shipments, ts in (("fcl", FCL, fcl, fcl_ts), ("lcl", LCL, lcl, lcl_ts)):
+            paths[key] = self.workdir / f"{key}.csv"
+            frame(shipments, table, ts).to_csv(paths[key], index=False)
+        env = {**os.environ, "DB_HOST": str(self.workdir), "DB_PORT": "5432",
+               "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
+        result = subprocess.run(
+            [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
+             "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
+             "--initiated-by", "test"],
+            cwd=self.workdir, env=env, capture_output=True, text=True)
+        return result.returncode == 0
+
+    def ids(self, table):
+        self.cur.execute(f"SELECT shipment_id FROM {table} ORDER BY 1")
+        return [r[0] for r in self.cur.fetchall()]
+
+
+def scenarios(h: Harness):
+    a, b, z = A[0], B[0], BYSTANDER[0]
+    other_identity = (A[0], 77, 77)  # same shipment_id as A, different cargo/position
+
+    h.seed(fcl=[A, BYSTANDER])
+    ok = h.load(fcl=[B], lcl=[A])
+    yield "FCL to LCL: no row left behind in FCL", ok and h.ids(FCL) == [b, z] and h.ids(LCL) == [a]
+
+    h.seed(lcl=[A, BYSTANDER])
+    ok = h.load(fcl=[A], lcl=[B])
+    yield "LCL to FCL: no row left behind in LCL", ok and h.ids(FCL) == [a] and h.ids(LCL) == [b, z]
+
+    h.seed(fcl=[A], lcl=[A])
+    ok = h.load(fcl=[A], lcl=[A])
+    yield "mixed shipment keeps both halves on reload", ok and h.ids(FCL) == [a] and h.ids(LCL) == [a]
+
+    h.seed(fcl=[A], lcl=[A])
+    ok = h.load(fcl=[A], lcl=[B])
+    yield "mixed to FCL only: LCL half is removed", ok and h.ids(FCL) == [a] and h.ids(LCL) == [b]
+
+    h.seed()
+    ok = h.load(fcl=[A], lcl=[A])
+    yield "new mixed shipment is inserted into both", ok and h.ids(FCL) == [a] and h.ids(LCL) == [a]
+
+    h.seed(fcl=[BYSTANDER], lcl=[BYSTANDER])
+    ok = h.load(fcl=[A], lcl=[B])
+    yield "shipments absent from both files are untouched", ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b, z]
+
+    h.seed(lcl=[A])
+    ok = h.load(fcl=[other_identity], lcl=[B])
+    yield "collision with a row in the other table stops the run", not ok and h.ids(FCL) == [] and h.ids(LCL) == [a]
+
+    h.seed()
+    ok = h.load(fcl=[A], lcl=[other_identity])
+    yield "collision between the two input files stops the run", not ok and h.ids(FCL) == [] and h.ids(LCL) == []
+
+    h.seed(fcl=[A], lcl=[B])
+    ok = h.load(fcl=[B], lcl=[A], lcl_ts="2025-06-01 07:00:00")
+    yield "a stale LCL file leaves both tables unchanged", not ok and h.ids(FCL) == [a] and h.ids(LCL) == [b]
+
+
+def main() -> int:
+    workdir = Path(tempfile.mkdtemp(prefix="shwx-load-test-"))
+    harness = None
+    try:
+        harness = Harness(workdir)
+        results = list(scenarios(harness))
+    finally:
+        if harness:
+            harness.stop()
+        shutil.rmtree(workdir, ignore_errors=True)
+    for name, passed in results:
+        print(f"{'PASS' if passed else 'FAIL'}  {name}")
+    print(f"{sum(p for _, p in results)}/{len(results)} passed")
+    return 0 if all(p for _, p in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
