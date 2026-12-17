@@ -1,0 +1,137 @@
+# =========================
+# 1. PYTHON
+# =========================
+
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+*.tmp
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# =========================
+# 2. VS CODE
+# =========================
+
+.vscode/settings.json
+.vscode/*.log
+.vscode/*.tmp
+
+# Allow launch/tasks (shared configs)
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# =========================
+# 3. INGESTION DATA (SENSITIVE)
+# =========================
+
+01_Ingestion/*
+
+# Keep structure but ignore contents
+!01_Ingestion/.gitkeep
+
+# =========================
+# 4. PROCESSED DATA
+# =========================
+
+02_Processing/Normalized_Output/*
+04_Exports/Excel_Model_Input/*
+
+# Keep folders
+!02_Processing/Normalized_Output/.gitkeep
+!04_Exports/Excel_Model_Input/.gitkeep
+
+# =========================
+# 5. DATASETS (VERY IMPORTANT)
+# =========================
+
+# Ignore actual business data
+06_Datasets/Company\ Data/*
+
+# Keep structure
+!06_Datasets/.gitkeep
+
+# =========================
+# 6. OBFUSCATION MAPPINGS
+# =========================
+# 2026-07-19: Mappings are under 06_Datasts/Company Data
+# and are protected by 5. DATASETS above
+
+# Allow template/example mappings only
+
+# =========================
+# 7. DATABASE TEMP FILES
+# =========================
+
+*.sqlite
+*.db
+*.bak
+
+# =========================
+# 8. OPERATING SYSTEM
+# =========================
+
+.DS_Store
+Thumbs.db
+
+# =========================
+# 9. LOGS & DEBUG
+# =========================
+
+logs/
+*.log
+
+# =========================
+# 10. EXPORT ARTIFACTS (OPTIONAL)
+# =======
+==================
+
+# Uncomment if you want to ignore all exports
+# 04_Exports/*
+
+# =========================
+# 11. NOTEBOOKS (IF ADDED LATER)
+# =========================
+
+.ipynb_checkpoints/
+
+# =========================
+# 12. FILES AND DIRECTORIES
+# =========================
+_Archive/
+Study\ Files/
+Directory\ Structure.md
+02_Processing/data
+02_Processing/obfuscation
+02_Processing/sources/*
+02_Processing/Ingestion/*
+02_Processing/phase0_output
+02_Processing/phase1_output
+02_Processing/phase2_output
+02_Processing/dry_run_output
+06_Datasets/Company\ Data/*
+
+
+.tmp.drivedownload/
+.tmp.driveupload/
+.memsearch/
+99_Archive/
+.venv/
+.vscode/
+Fedora.session.sql
+Shipping-Worx Workspace.code-workspace
+*.pgerd
+99_Archive/06_Datasets/Company Data/Work Completed/Consolidated 2024-2025 Data Anonymized.xlsx
+99_Archive/06_Datasets/Company Data/Work Completed/Consolidated 2024-2025 Data Anonymized-PostgreSQL ingested - vendorid.xlsx
+99_Archive/06_Datasets/Company Data/Work Completed/Consolidated 2024-2025 Data Anonymized-PostgreSQL ingested.csv
+99_Archive/06_Datasets/Company Data/Work Completed/Consolidated 2024-2025 Data Anonymized-PostgreSQL ingested.xlsx
+
+# =========================
+# 13. CREDENTIALS
+# =========================
+.env

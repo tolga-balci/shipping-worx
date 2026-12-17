@@ -1,0 +1,366 @@
+"""
+File: run_phase02_ocean_fcl_lcl_load.py
+Layer: 02_Processing / Phase 2, Act step (Ingest -> Store -> Act, ADR 009)
+Responsibility: loads one explicit phase2_output/ FCL/LCL CSV pair into
+                fact.ocean_fcl_shipments / fact.ocean_lcl_shipments,
+                using delete-then-insert per shipment_id (see the
+                project's design draft, decision #9), guarded by:
+
+  1. An ADR 016 shipment_id collision check (shipment_load_helpers.py,
+     already built and tested against a scratch table -- this is where
+     it gets wired into a real load for the first time). A collision
+     (same shipment_id, DIFFERENT cargo_id/position_id) halts the
+     ENTIRE run before a single row is touched -- never a partial
+     write, matching the helper's own documented contract.
+  2. A data-freshness safeguard on source_manifest_timestamp (design
+     draft Section 8): refuses to load a file whose newest
+     source_manifest_timestamp is OLDER than what's already loaded --
+     the scenario this guards against is an accidentally stale re-run
+     (e.g. after a delayed ERP export) silently overwriting fresher
+     data that was already loaded. The check compares the INCOMING
+     FILE's max timestamp against the CURRENT FLOOR, which is the
+     greater of: MAX(source_manifest_timestamp) already in the target
+     fact table, and MAX(file_datetime) from metadata.etl_files for
+     this shipment_type's last successful load (the two-tier design --
+     primary source is the fact table itself, metadata.etl_files is
+     the backup/audit trail). A file whose max EQUALS the floor is
+     allowed through (a legitimate same-day re-run, e.g. after fixing
+     an obfuscation-mapping gap) -- only strictly older is refused.
+
+     Deliberately whole-file grained, not per-shipment_id: the concern
+     this was asked to guard against is "the operator pointed the load
+     script at an old snapshot by mistake", which this catches cleanly
+     (an older snapshot's overall max can only be <= a newer one's, in
+     a chronologically-consistent Type-1 pipeline). Per-shipment_id
+     staleness tracking would add real complexity for a scenario that
+     was never raised as a live concern -- not built here.
+
+FCL and LCL load inside ONE transaction -- both come from the same
+Phase 1 source file, split together, so loading one half without the
+other would leave a shipment's data inconsistently split. Either both
+commit or neither does.
+
+THIS SCRIPT ONLY LOADS. It never picks a file for you -- both
+--fcl-file and --lcl-file are required, explicit arguments (never a
+"latest file" auto-pick, unlike the Store step) so a stale or wrong
+file is never loaded by accident of glob ordering. Run explicitly and
+separately, by hand, after reviewing the Store step's CSV output --
+see run_phase02_ocean_fcl_lcl_split.py.
+
+Requires: pip install psycopg2-binary python-dotenv (first added here
+-- see test_shipment_load_safety.py for this project's only other
+direct-psycopg2 usage, a throwaway test script). Credentials are read
+from environment variables (via a local, gitignored .env file), never
+hardcoded -- unlike test_shipment_load_safety.py's inline placeholder,
+which was fine for a manual, one-off test but not for a script that
+writes real production data.
+
+Required environment variables (put these in a .env file next to this
+script, or export them before running):
+    DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+import pandas as pd
+import psycopg2
+from dotenv import load_dotenv
+from psycopg2.extras import execute_values
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from shipment_load_helpers import LoadDecision, check_shipment_load_safety
+
+FCL_TABLE = "fact.ocean_fcl_shipments"
+LCL_TABLE = "fact.ocean_lcl_shipments"
+
+# Column order matches the executed DDL exactly (information_schema.columns,
+# ordinal_position) minus the generated container_size column (Postgres
+# computes it -- never write to it) and, for LCL, minus the identity
+# lcl_shipment_id column (Postgres assigns it).
+FCL_COLUMNS = [
+    "cargo_id", "position_id", "job_type_id", "operations_group_code",
+    "operations_branch_code", "account_manager_id", "support_manager_id",
+    "mother_carrier_code", "mother_vessel_name", "mother_voyage_no",
+    "shipment_key", "booking_date", "feeder_sail_date",
+    "company_to_invoice_id", "shipper_id", "customer_id", "consignee_id",
+    "load_port_agent_code", "discharge_port_agent_code", "feeder_load_port",
+    "discharge_port", "final_destination", "status_code_id",
+    "master_bl_no", "source_manifest_timestamp", "transshipment_port",
+    "shipment_id", "container_type", "container_code", "container_count",
+]
+
+LCL_COLUMNS = FCL_COLUMNS + ["shipment_volume_cbm"]
+
+# Explicit target type per column, keyed against the executed DDL --
+# used to clean each cell right before it goes into an INSERT tuple.
+# Needed because a plain CSV round-trip loses pandas' Int64 dtype: a
+# column with even one blank cell anywhere in the file reads back as
+# float64 (an integer ID prints as "16858.0", and a numpy.float64
+# object at that), and pandas' NaN cannot be reliably swapped for a
+# real Python None on a numeric column at the DataFrame level (a
+# DataFrame-wide `.where(df.notnull(), None)` gets silently coerced
+# back to NaN by float64 storage) -- so the cleaning has to happen per
+# CELL, at insert time, not once over the whole DataFrame. `str` means
+# "pass through as the object pandas already gave us" -- text columns
+# survive the round-trip as plain Python str with no cleanup needed,
+# and the three timestamp-shaped columns (booking_date, feeder_sail_date,
+# source_manifest_timestamp) are left as their ISO-formatted strings
+# for Postgres's own input parser to cast, not parsed here.
+_INT = int
+_FLOAT = float
+_STR = str
+
+FCL_COLUMN_TYPES = {
+    "cargo_id": _INT, "position_id": _INT, "job_type_id": _INT,
+    "operations_group_code": _STR, "operations_branch_code": _STR,
+    "account_manager_id": _INT, "support_manager_id": _INT,
+    "mother_carrier_code": _STR, "mother_vessel_name": _STR, "mother_voyage_no": _STR,
+    "shipment_key": _STR, "booking_date": _STR, "feeder_sail_date": _STR,
+    "company_to_invoice_id": _INT, "shipper_id": _INT, "customer_id": _INT,
+    "consignee_id": _INT, "load_port_agent_code": _STR,
+    "discharge_port_agent_code": _STR, "feeder_load_port": _INT,
+    "discharge_port": _INT, "final_destination": _INT, "status_code_id": _INT,
+    "master_bl_no": _STR, "source_manifest_timestamp": _STR,
+    "transshipment_port": _INT, "shipment_id": _INT,
+    "container_type": _STR, "container_code": _INT, "container_count": _INT,
+}
+LCL_COLUMN_TYPES = {
+    **FCL_COLUMN_TYPES,
+    "container_count": _FLOAT,       # fractional on LCL -- see design draft decision #10
+    "shipment_volume_cbm": _FLOAT,
+}
+
+
+def clean_cell(value, caster):
+    """
+    Converts one pandas cell to a value psycopg2 can bind safely:
+    real NaN/None -> Python None (a true SQL NULL, never the numeric
+    NaN value); everything else -> the target column's native Python
+    type, never a numpy scalar. See the column-type tables above for
+    why this can't be done once over the whole DataFrame.
+    """
+    if value is None:
+        return None
+    if isinstance(value, float) and pd.isna(value):
+        return None
+    return caster(value)
+
+
+class StaleLoadError(RuntimeError):
+    """Raised when the incoming file is older than what's already loaded."""
+
+
+class CollisionError(RuntimeError):
+    """Raised on an ADR 016 shipment_id collision -- see shipment_load_helpers.py."""
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Load a phase2_output/ FCL/LCL CSV pair into the fact tables."
+    )
+    parser.add_argument(
+        "--fcl-file", required=True, type=Path,
+        help="Path to the Ocean-FCL-*.csv file to load (explicit -- no auto-pick).",
+    )
+    parser.add_argument(
+        "--lcl-file", required=True, type=Path,
+        help="Path to the matching Ocean-LCL-*.csv file to load (explicit -- no auto-pick).",
+    )
+    parser.add_argument(
+        "--initiated-by", default=os.environ.get("USER", "unknown"),
+        help="Recorded in metadata.etl_runs.initiated_by. Defaults to $USER.",
+    )
+    return parser.parse_args()
+
+
+def db_config_from_env() -> dict:
+    load_dotenv()
+    required = ["DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD"]
+    missing = [key for key in required if not os.environ.get(key)]
+    if missing:
+        raise RuntimeError(
+            f"Missing required environment variable(s): {', '.join(missing)}. "
+            "Set them in a .env file next to this script, or export them "
+            "before running. See this script's module docstring."
+        )
+    return dict(
+        host=os.environ["DB_HOST"],
+        port=int(os.environ.get("DB_PORT", 5432)),
+        dbname=os.environ["DB_NAME"],
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+    )
+
+
+def read_csv(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(f"No such file: {path}")
+    # No NaN/None cleanup here -- deliberately. It has to happen per
+    # cell, at insert-tuple-building time, using each column's known
+    # target type (clean_cell(), above) -- see FCL_COLUMN_TYPES'
+    # comment for why a DataFrame-wide cleanup silently fails on
+    # genuinely numeric columns.
+    return pd.read_csv(path)
+
+
+def check_freshness(cur, table: str, shipment_type: str, incoming_max_ts) -> None:
+    """
+    Raises StaleLoadError if incoming_max_ts is older than the current
+    floor. See this module's docstring for the two-tier design.
+    """
+    cur.execute(f"SELECT MAX(source_manifest_timestamp) FROM {table}")
+    (primary_floor,) = cur.fetchone()
+
+    cur.execute(
+        "SELECT MAX(file_datetime) FROM metadata.etl_files "
+        "WHERE shipment_type = %s AND status = 'success'",
+        (shipment_type,),
+    )
+    (secondary_floor,) = cur.fetchone()
+
+    candidates = [ts for ts in (primary_floor, secondary_floor) if ts is not None]
+    floor = max(candidates) if candidates else None
+
+    if floor is not None and incoming_max_ts < floor:
+        raise StaleLoadError(
+            f"Refusing to load into {table}: incoming file's newest "
+            f"source_manifest_timestamp ({incoming_max_ts}) is older than "
+            f"the current floor ({floor}). This file looks stale relative "
+            f"to what's already loaded -- if that's genuinely expected "
+            f"(e.g. reloading a deliberately older snapshot), that needs "
+            f"a human decision, not this script overriding the safeguard."
+        )
+
+
+def check_collisions(cur, table: str, df: pd.DataFrame) -> None:
+    """
+    Runs shipment_load_helpers.check_shipment_load_safety() once per
+    unique shipment_id in the incoming file -- BEFORE any write to this
+    table. Any COLLISION halts the whole run immediately (raises, does
+    not continue to check the rest), matching the helper's own "hard
+    stop, do not write" contract from ADR 016.
+    """
+    unique_shipments = df.drop_duplicates(subset=["shipment_id"])[
+        ["shipment_id", "cargo_id", "position_id"]
+    ]
+    for _, row in unique_shipments.iterrows():
+        decision = check_shipment_load_safety(
+            cur, table, int(row["shipment_id"]), int(row["cargo_id"]), int(row["position_id"])
+        )
+        if decision == LoadDecision.COLLISION:
+            raise CollisionError(
+                f"ADR 016 shipment_id collision in {table}: shipment_id "
+                f"{row['shipment_id']} already exists with a DIFFERENT "
+                f"(cargo_id, position_id) than this file's "
+                f"({row['cargo_id']}, {row['position_id']}). Halting -- "
+                f"this needs human investigation (see ADR 016's Collision "
+                f"resolution mechanism), never an automatic overwrite."
+            )
+
+
+def load_table(
+    cur,
+    csv_path: Path,
+    table: str,
+    columns: list[str],
+    column_types: dict,
+    shipment_type: str,
+    run_id: int,
+) -> int:
+    df = read_csv(csv_path)
+
+    incoming_max_ts = pd.to_datetime(df["source_manifest_timestamp"]).max()
+    check_freshness(cur, table, shipment_type, incoming_max_ts)
+    check_collisions(cur, table, df)
+
+    shipment_ids = df["shipment_id"].astype(int).unique().tolist()
+
+    cur.execute(f"DELETE FROM {table} WHERE shipment_id = ANY(%s)", (shipment_ids,))
+    deleted = cur.rowcount
+
+    rows = [
+        tuple(clean_cell(row[col], column_types[col]) for col in columns)
+        for _, row in df.iterrows()
+    ]
+    col_list = ", ".join(columns)
+    execute_values(
+        cur, f"INSERT INTO {table} ({col_list}) VALUES %s", rows
+    )
+
+    cur.execute(
+        "INSERT INTO metadata.etl_files "
+        "(run_id, file_name, file_datetime, shipment_type, status, row_count, processed_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, now())",
+        (run_id, csv_path.name, incoming_max_ts, shipment_type, "success", len(df)),
+    )
+
+    print(
+        f"{table}: deleted {deleted} existing row(s) for "
+        f"{len(shipment_ids)} shipment_id(s), inserted {len(rows)} row(s) "
+        f"from {csv_path.name}."
+    )
+    return len(rows)
+
+
+def main() -> None:
+    args = parse_args()
+    db_config = db_config_from_env()
+
+    conn = psycopg2.connect(**db_config)
+    conn.autocommit = False
+    cur = conn.cursor()
+
+    # The run row is inserted and committed FIRST, on its own, before any
+    # loading starts -- so run_id is durable even if everything after
+    # this fails. A rollback later undoes the FCL/LCL DELETE/INSERT and
+    # this run's metadata.etl_files rows, but never this etl_runs row:
+    # metadata.etl_runs exists to answer "what happened", including "it
+    # failed and here's why", so a failed run must leave a record, not
+    # vanish along with the data changes it attempted.
+    cur.execute(
+        "INSERT INTO metadata.etl_runs (initiated_by, notes) VALUES (%s, %s) "
+        "RETURNING run_id",
+        (args.initiated_by, f"FCL={args.fcl_file.name}, LCL={args.lcl_file.name}"),
+    )
+    (run_id,) = cur.fetchone()
+    conn.commit()
+
+    try:
+        load_table(cur, args.fcl_file, FCL_TABLE, FCL_COLUMNS, FCL_COLUMN_TYPES, "ocean_fcl", run_id)
+        load_table(cur, args.lcl_file, LCL_TABLE, LCL_COLUMNS, LCL_COLUMN_TYPES, "ocean_lcl", run_id)
+
+        cur.execute(
+            "UPDATE metadata.etl_runs SET run_end_ts = now(), status = 'success' "
+            "WHERE run_id = %s",
+            (run_id,),
+        )
+        conn.commit()
+        print(f"\nRun {run_id} committed successfully.")
+
+    except Exception as exc:
+        conn.rollback()  # undoes the FCL/LCL DELETE/INSERT and this run's etl_files rows
+        cur.execute(
+            "UPDATE metadata.etl_runs "
+            "SET run_end_ts = now(), status = 'failed', "
+            "    notes = notes || ' | ERROR: ' || %s "
+            "WHERE run_id = %s",
+            (str(exc), run_id),
+        )
+        conn.commit()
+        print(
+            f"\nLoad FAILED, rolled back all data changes "
+            f"(run {run_id} recorded as failed): {exc}",
+            file=sys.stderr,
+        )
+        raise
+
+    finally:
+        cur.close()
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()
