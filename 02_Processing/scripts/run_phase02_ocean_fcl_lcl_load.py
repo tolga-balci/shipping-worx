@@ -45,6 +45,12 @@ containers plus a part container) legitimately has rows in both, so
 neither table can be replaced on its own. All checks on both files run
 before the first DELETE. Either everything commits or nothing does.
 
+--dry-run runs the whole load, checks and writes included, inside the
+transaction and rolls it back at the end (SHWX-00093). Its output lists the
+rows that would be deleted and inserted. The run stays in metadata.etl_runs
+with status 'dry_run'. A check that fails in a dry run fails the same way as
+a real run and is recorded as 'failed'. The air loader works the same way.
+
 THIS SCRIPT ONLY LOADS. It never picks a file for you -- both
 --fcl-file and --lcl-file are required, explicit arguments (never a
 "latest file" auto-pick, unlike the Store step) so a stale or wrong
@@ -175,6 +181,13 @@ def parse_args() -> argparse.Namespace:
         help="Path to the matching Ocean-LCL-*.csv file to load (explicit -- no auto-pick).",
     )
     parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Run every check, delete and insert inside the transaction, print "
+             "what would change, then roll everything back. The run is recorded "
+             "in metadata.etl_runs as 'dry_run'; no fact row and no "
+             "metadata.etl_files row is kept (SHWX-00093).",
+    )
+    parser.add_argument(
         "--initiated-by", default=os.environ.get("USER", "unknown"),
         help="Recorded in metadata.etl_runs.initiated_by. Defaults to $USER.",
     )
@@ -279,11 +292,12 @@ def check_collisions(cur, frames: list[pd.DataFrame]) -> None:
                 )
 
 
-def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int) -> None:
+def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = False) -> None:
     """
     Loads one FCL/LCL file pair, replacing each shipment across both
     tables (ADR 020). The order matters: every check first, then every
-    delete, then every insert. The caller owns the transaction.
+    delete, then every insert. The caller owns the transaction, and rolls
+    it back after a dry run. dry_run only changes the wording of the report.
     """
     targets = [
         (fcl_path, FCL_TABLE, FCL_COLUMNS, FCL_COLUMN_TYPES, "ocean_fcl"),
@@ -326,10 +340,11 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int) -> None:
             (run_id, path.name, incoming_max_ts, shipment_type, "success", len(df)),
         )
 
+        verbs = ("would delete", "would insert") if dry_run else ("deleted", "inserted")
         print(
-            f"{table}: deleted {deleted[table]} existing row(s) for "
+            f"{table}: {verbs[0]} {deleted[table]} existing row(s) for "
             f"{len(shipment_ids)} shipment_id(s) across both files, "
-            f"inserted {len(rows)} row(s) from {path.name}."
+            f"{verbs[1]} {len(rows)} row(s) from {path.name}."
         )
 
 
@@ -351,21 +366,41 @@ def main() -> None:
     cur.execute(
         "INSERT INTO metadata.etl_runs (initiated_by, notes) VALUES (%s, %s) "
         "RETURNING run_id",
-        (args.initiated_by, f"FCL={args.fcl_file.name}, LCL={args.lcl_file.name}"),
+        (
+            args.initiated_by,
+            f"FCL={args.fcl_file.name}, LCL={args.lcl_file.name}"
+            + (" [DRY RUN]" if args.dry_run else ""),
+        ),
     )
     (run_id,) = cur.fetchone()
     conn.commit()
 
     try:
-        load_pair(cur, args.fcl_file, args.lcl_file, run_id)
+        load_pair(cur, args.fcl_file, args.lcl_file, run_id, dry_run=args.dry_run)
 
-        cur.execute(
-            "UPDATE metadata.etl_runs SET run_end_ts = now(), status = 'success' "
-            "WHERE run_id = %s",
-            (run_id,),
-        )
-        conn.commit()
-        print(f"\nRun {run_id} committed successfully.")
+        if args.dry_run:
+            # Same shape as the air loader: everything ran, so every check
+            # passed. Undo the DELETE/INSERT and the etl_files rows, keep
+            # the run record, and mark it as a dry run.
+            conn.rollback()
+            cur.execute(
+                "UPDATE metadata.etl_runs SET run_end_ts = now(), status = 'dry_run' "
+                "WHERE run_id = %s",
+                (run_id,),
+            )
+            conn.commit()
+            print(
+                f"\nDRY RUN -- all checks passed, no data changes committed "
+                f"(run {run_id} recorded as dry_run)."
+            )
+        else:
+            cur.execute(
+                "UPDATE metadata.etl_runs SET run_end_ts = now(), status = 'success' "
+                "WHERE run_id = %s",
+                (run_id,),
+            )
+            conn.commit()
+            print(f"\nRun {run_id} committed successfully.")
 
     except Exception as exc:
         conn.rollback()  # undoes the FCL/LCL DELETE/INSERT and this run's etl_files rows

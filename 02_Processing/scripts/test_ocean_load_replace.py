@@ -116,18 +116,29 @@ class Harness:
                 marks = ", ".join(["%s"] * len(df.columns))
                 self.cur.execute(f"INSERT INTO {table} ({', '.join(df.columns)}) VALUES ({marks})", tuple(row))
 
-    def load(self, fcl=(), lcl=(), fcl_ts=NEW, lcl_ts=NEW):
+    def runs(self):
+        """(status, notes ends with the dry-run marker) for every run, oldest first."""
+        self.cur.execute("SELECT status, notes LIKE '%[DRY RUN]%' FROM metadata.etl_runs ORDER BY run_id")
+        return self.cur.fetchall()
+
+    def file_rows(self):
+        self.cur.execute("SELECT count(*) FROM metadata.etl_files")
+        return self.cur.fetchone()[0]
+
+    def load(self, fcl=(), lcl=(), fcl_ts=NEW, lcl_ts=NEW, dry_run=False):
         paths = {}
         for key, table, shipments, ts in (("fcl", FCL, fcl, fcl_ts), ("lcl", LCL, lcl, lcl_ts)):
             paths[key] = self.workdir / f"{key}.csv"
             frame(shipments, table, ts).to_csv(paths[key], index=False)
         env = {**os.environ, "DB_HOST": str(self.workdir), "DB_PORT": "5432",
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
-        result = subprocess.run(
-            [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
-             "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
-             "--initiated-by", "test"],
-            cwd=self.workdir, env=env, capture_output=True, text=True)
+        command = [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
+                   "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
+                   "--initiated-by", "test"]
+        if dry_run:
+            command.append("--dry-run")
+        result = subprocess.run(command, cwd=self.workdir, env=env, capture_output=True, text=True)
+        self.output = result.stdout
         return result.returncode == 0
 
     def ids(self, table):
@@ -174,6 +185,24 @@ def scenarios(h: Harness):
     h.seed(fcl=[A], lcl=[B])
     ok = h.load(fcl=[B], lcl=[A], lcl_ts="2025-06-01 07:00:00")
     yield "a stale LCL file leaves both tables unchanged", not ok and h.ids(FCL) == [a] and h.ids(LCL) == [b]
+
+    # --- --dry-run (SHWX-00093) ---
+    h.seed(fcl=[A, BYSTANDER], lcl=[B])
+    ok = h.load(fcl=[B], lcl=[A], dry_run=True)
+    yield "dry run changes no fact row", ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b]
+    yield "dry run keeps its run record and no etl_files row", h.runs() == [("dry_run", True)] and h.file_rows() == 0
+    yield "dry run reports what it would do", "would delete" in h.output and "would insert" in h.output and "DRY RUN" in h.output
+
+    ok = h.load(fcl=[B], lcl=[A])
+    yield "a real load right after a dry run commits", ok and h.ids(FCL) == [b, z] and h.ids(LCL) == [a] and h.file_rows() == 2
+
+    h.seed(lcl=[A])
+    ok = h.load(fcl=[other_identity], lcl=[B], dry_run=True)
+    yield "a collision stops a dry run and it is recorded as failed", not ok and h.runs() == [("failed", True)] and h.ids(LCL) == [a]
+
+    h.seed(fcl=[A], lcl=[B])
+    ok = h.load(fcl=[B], lcl=[A], lcl_ts="2025-06-01 07:00:00", dry_run=True)
+    yield "a stale file stops a dry run and it is recorded as failed", not ok and h.runs() == [("failed", True)] and h.ids(FCL) == [a]
 
 
 def main() -> int:
