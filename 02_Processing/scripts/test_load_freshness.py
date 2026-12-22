@@ -162,7 +162,7 @@ class Harness:
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
         result = subprocess.run([sys.executable, *command, "--initiated-by", "test"],
                                 cwd=self.workdir, env=env, capture_output=True, text=True)
-        return result.returncode == 0, "StaleLoadError" in result.stderr
+        return result.returncode == 0, "from an earlier day than" in result.stderr
 
     def stored(self, mode: str):
         self.cur.execute(f"SELECT source_manifest_timestamp::text FROM {MODES[mode][0]}")

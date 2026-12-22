@@ -77,7 +77,11 @@ def schema_sql():
     return f"""
         CREATE SCHEMA fact;
         CREATE SCHEMA metadata;
-        {table(FCL, "integer")}
+        CREATE SCHEMA core;
+        CREATE TABLE core.shipper (shipper_id bigint PRIMARY KEY);
+        INSERT INTO core.shipper VALUES (1);
+        {table(FCL, "integer", ", FOREIGN KEY (company_to_invoice_id) REFERENCES core.shipper(shipper_id)")}
+        ALTER TABLE {FCL} ALTER COLUMN feeder_sail_date SET NOT NULL;
         {table(LCL, "numeric", ", shipment_volume_cbm numeric")}
         CREATE TABLE metadata.etl_runs (
             run_id serial PRIMARY KEY, initiated_by text, notes text,
@@ -116,18 +120,37 @@ class Harness:
                 marks = ", ".join(["%s"] * len(df.columns))
                 self.cur.execute(f"INSERT INTO {table} ({', '.join(df.columns)}) VALUES ({marks})", tuple(row))
 
-    def load(self, fcl=(), lcl=(), fcl_ts=NEW, lcl_ts=NEW):
+    def runs(self):
+        """(status, notes ends with the dry-run marker) for every run, oldest first."""
+        self.cur.execute("SELECT status, notes LIKE '%[DRY RUN]%' FROM metadata.etl_runs ORDER BY run_id")
+        return self.cur.fetchall()
+
+    def last_note(self):
+        self.cur.execute("SELECT notes FROM metadata.etl_runs ORDER BY run_id DESC LIMIT 1")
+        return self.cur.fetchone()[0]
+
+    def file_rows(self):
+        self.cur.execute("SELECT count(*) FROM metadata.etl_files")
+        return self.cur.fetchone()[0]
+
+    def load(self, fcl=(), lcl=(), fcl_ts=NEW, lcl_ts=NEW, dry_run=False, mutate=None):
         paths = {}
         for key, table, shipments, ts in (("fcl", FCL, fcl, fcl_ts), ("lcl", LCL, lcl, lcl_ts)):
             paths[key] = self.workdir / f"{key}.csv"
-            frame(shipments, table, ts).to_csv(paths[key], index=False)
+            df = frame(shipments, table, ts)
+            if mutate:
+                mutate(key, df)
+            df.to_csv(paths[key], index=False)
         env = {**os.environ, "DB_HOST": str(self.workdir), "DB_PORT": "5432",
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
-        result = subprocess.run(
-            [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
-             "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
-             "--initiated-by", "test"],
-            cwd=self.workdir, env=env, capture_output=True, text=True)
+        command = [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
+                   "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
+                   "--initiated-by", "test"]
+        if dry_run:
+            command.append("--dry-run")
+        result = subprocess.run(command, cwd=self.workdir, env=env, capture_output=True, text=True)
+        self.output = result.stdout
+        self.errors = result.stderr
         return result.returncode == 0
 
     def ids(self, table):
@@ -174,6 +197,58 @@ def scenarios(h: Harness):
     h.seed(fcl=[A], lcl=[B])
     ok = h.load(fcl=[B], lcl=[A], lcl_ts="2025-06-01 07:00:00")
     yield "a stale LCL file leaves both tables unchanged", not ok and h.ids(FCL) == [a] and h.ids(LCL) == [b]
+
+    # --- --dry-run (SHWX-00093) ---
+    h.seed(fcl=[A, BYSTANDER], lcl=[B])
+    ok = h.load(fcl=[B], lcl=[A], dry_run=True)
+    yield "dry run changes no fact row", ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b]
+    yield "dry run keeps its run record and no etl_files row", h.runs() == [("dry_run", True)] and h.file_rows() == 0
+    yield "dry run reports what it would do", "would delete" in h.output and "would insert" in h.output and "DRY RUN" in h.output
+
+    ok = h.load(fcl=[B], lcl=[A])
+    yield "a real load right after a dry run commits", ok and h.ids(FCL) == [b, z] and h.ids(LCL) == [a] and h.file_rows() == 2
+
+    h.seed(lcl=[A])
+    ok = h.load(fcl=[other_identity], lcl=[B], dry_run=True)
+    yield "a collision stops a dry run and it is recorded as failed", not ok and h.runs() == [("failed", True)] and h.ids(LCL) == [a]
+
+    h.seed(fcl=[A], lcl=[B])
+    ok = h.load(fcl=[B], lcl=[A], lcl_ts="2025-06-01 07:00:00", dry_run=True)
+    yield "a stale file stops a dry run and it is recorded as failed", not ok and h.runs() == [("failed", True)] and h.ids(FCL) == [a]
+
+    # --- readable failure reports (SHWX-00102) ---
+    def unknown_shipper(key, df):
+        if key == "fcl":
+            df["company_to_invoice_id"] = 9407
+
+    def empty_sail_date(key, df):
+        if key == "fcl":
+            df["feeder_sail_date"] = None
+
+    h.seed()
+    ok = h.load(fcl=[A], lcl=[B], mutate=unknown_shipper)
+    yield "a missing reference value fails with a plain reason, no traceback", (
+        not ok and "company_to_invoice_id" in h.errors and "9407" in h.errors
+        and "core.shipper" in h.errors and "Traceback" not in h.errors
+        and h.ids(FCL) == [] and h.ids(LCL) == [])
+    yield "the reason is stored in the run record", h.runs()[-1][0] == "failed" and "9407" in h.last_note()
+
+    ok = h.load(fcl=[A], lcl=[B], mutate=empty_sail_date)
+    yield "an empty cell in a NOT NULL column is named", (
+        not ok and "feeder_sail_date" in h.errors and "Traceback" not in h.errors)
+
+    def both(key, df):
+        unknown_shipper(key, df)
+        empty_sail_date(key, df)
+
+    ok = h.load(fcl=[A], lcl=[B], mutate=both)
+    yield "several problems are reported together", (
+        not ok and "1." in h.errors and "2." in h.errors
+        and "company_to_invoice_id" in h.errors and "feeder_sail_date" in h.errors)
+
+    h.seed(lcl=[A])
+    ok = h.load(fcl=[other_identity], lcl=[B])
+    yield "a collision fails with a plain reason, no traceback", not ok and "collision" in h.errors and "Traceback" not in h.errors
 
 
 def main() -> int:
