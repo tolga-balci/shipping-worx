@@ -49,7 +49,7 @@ Read-only check on 2026-12-22: PUBLIC holds `SELECT` on that table and nothing e
 | SHWX-00073 | Direction: keep the newest five files per mode. Details open |
 | SHWX-00072 | Closed. The archive's air rows carry carrier codes that also appear in ocean rows. Tolga confirmed they are valid forwarder shipments. All of the codes exist in `core.carrier`. No correction |
 | SHWX-00095 | The project update notes are sanitized and published. The ERP name, employer name, real company, vessel and staff names, source status texts and real-name-to-ID pairs were removed. ADR 018 revised |
-| SHWX-00096 | The unused scratch schema is dropped. Tolga runs the script |
+| SHWX-00096 | Done. Tolga ran `09_drop_scratch_schema.sql` in pgAdmin on 2026-12-22. A read-only query afterwards showed the `scratch` schema and its table gone and the other four schemas untouched (PR #99) |
 
 ## Open Items
 

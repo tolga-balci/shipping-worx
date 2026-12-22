@@ -97,4 +97,4 @@ A review of the notes found the following kinds of content, none of which may be
 
 Decoy identities and carrier names that exist in the database stay, as in the table of Section 2.
 
-The rule from now on: a note never quotes a real value from the conversion tables, and a scan against those tables runs before a note is published. Only the notes named `Project Update` are published. The monthly updates and the two phase notes stay private until they are reviewed in the same way.
+The rule from now on: a note never quotes a real value from the conversion tables, and a scan against those tables runs before a note is published. The first publication, on 2026-12-22, held the notes named `Project Update`. The monthly updates and the two phase notes followed the same day, after the same review. Every file in `08_Project_Control/` is now published.
