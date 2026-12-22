@@ -73,6 +73,7 @@ year(booking_date) × 10¹⁰ + cargo_id × 10⁵ + position_id
 03_Database/Procedures/    Onboarding checklist and reference-data scripts
 06_Datasets/Source Files/  Public reference data (ISO 6346 container types)
 07_Documentation/          Architecture Decision Records, data dictionary
+08_Project_Control/        Dated project update notes
 09_Portfolio_Output/       Case studies
 AGENTS.md                  Technical guide to the codebase
 ```
@@ -83,6 +84,7 @@ AGENTS.md                  Technical guide to the codebase
 - [ADR 007](07_Documentation/Architecture/ADR%20007%20-%20Layered%20Data%20Architecture.md): the original layered design, and why it was superseded
 - [ADR 014](07_Documentation/Architecture/ADR%20014%20-%20Shipper%20Consignee%20Terminology%20and%20Schema%20Rename.md): the shipper/consignee terminology rename
 - [ADR 019](07_Documentation/Architecture/ADR%20019%20-%20Hard%20Stop%20On%20Missing%20Container%20Type.md): how a data-quality warning became a hard stop
+- [Project update notes](08_Project_Control/): what was done, found and decided, session by session. Names are replaced with generic terms ([ADR 018](07_Documentation/Architecture/ADR%20018%20-%20Publication%20Rules%20and%20Private%20Business%20Filter%20Table.md))
 
 ## 📈 Status (December 2026)
 

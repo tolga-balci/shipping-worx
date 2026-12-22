@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
+- **Revised:** 2026-12-22 (project update notes published, Section 7)
 - **Owner(s):** Tolga Balcı
 - **Scope:** Shipping-Worx
 - **Related:** ADR 001 (No Sensitive Company Data in Git)
@@ -40,7 +41,8 @@ value would have stopped rows from being excluded without any error.
 | Real carrier names | allowed: vessel, voyage, port and destination obfuscation breaks the link to real shipments |
 | Generic source column headers found in any ERP | allowed |
 | Values held in the database (decoy identities, assigned identifiers) | allowed, except the history archive, which is not quoted |
-| `08_Project_Control/` and `99_Archive/` | not published |
+| `08_Project_Control/` | the dated project update notes are published, after sanitizing and a scan (Section 7). Revised 2026-12-22 |
+| `99_Archive/` | not published |
 
 
 ### 3. Alternatives Considered
@@ -58,7 +60,7 @@ value would have stopped rows from being excluded without any error.
   header rows and `BusinessFilter-Values.csv`.
 - A reader of the public repository cannot run the pipeline without private
   tables and source data. This is intended.
-- Dated notes written before 2026-12-01 use the earlier file names.
+- Dated notes written before 2026-12-01 used the earlier file names. The sanitizing of 2026-12-22 (Section 7) changed them to the `ERP` names.
 
 
 ### 5. Validation
@@ -76,3 +78,23 @@ value would have stopped rows from being excluded without any error.
   `REPRESENTATIVE_EXCLUSIONS`, `FIRM_EXCLUSIONS`, `ALICI_RENAMES`
 - `02_Processing/obfuscation/BusinessFilter-Values.csv`, mirrored in
   `06_Datasets/Company Data/`; columns `filter_list;match_value;replacement`
+
+
+### 7. Revision 2026-12-22: Project Update Notes Are Published
+
+The dated notes in `08_Project_Control/` show the progress of the project, so Tolga decided to publish them. They had been written for private use and the original rule kept the folder out of the repository.
+
+A review of the notes found the following kinds of content, none of which may be public:
+
+| Found in the notes | Treatment |
+|---|---|
+| The ERP application name, including inside file names | replaced by `ERP`, as in the conversion table file names |
+| The employer name and the names of the legacy project's files | replaced by a generic description |
+| Real names of customers, vendors, vessels, staff and third-party agents | removed. Counts, ticket numbers and decoy identifiers stay |
+| Raw source spellings mapped to codes (for example agency names) | removed. The resulting codes stay |
+| Source status texts | removed. The English status stays |
+| Personal attributes of staff used as context for decoys | removed |
+
+Decoy identities and carrier names that exist in the database stay, as in the table of Section 2.
+
+The rule from now on: a note never quotes a real value from the conversion tables, and a scan against those tables runs before a note is published. Only the notes named `Project Update` are published. The monthly updates and the two phase notes stay private until they are reviewed in the same way.
