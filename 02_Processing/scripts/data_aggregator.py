@@ -2,7 +2,7 @@
 File: data_aggregator.py
 Layer: 02_Processing / Deduplication Engine
 Responsibility: Assembles per-file DataFrames, applies business filters,
-                sorts chronologically, and deduplicates by YUK NO.
+                sorts chronologically, and deduplicates by booking year + YUK NO.
 
 WHAT THIS FILE DOES NOT DO
 ----------------------------
@@ -35,7 +35,8 @@ This file therefore focuses purely on:
   2. Tagging each row with its source file and timestamp
   3. Combining all frames into one dataset
   4. Sorting chronologically (newest file first)
-  5. Deduplicating by a mode-specific key (YUK NO for ocean, MAWB NO for air)
+  5. Deduplicating by booking year + YUK NO (ADR 022). YUK NO restarts every
+     year, so the same number in two booking years is two shipments.
   6. Computing derived columns (BI_Operation_Group_Code)
   7. Applying business row-exclusion filters
 """
@@ -209,6 +210,7 @@ class DataAggregatorAndDeduplicator:
         date_cols:        List[str]  = None,
         float_cols:       List[str]  = None,
         dedup_key:        str        = "YUK NO",
+        booking_date_col: str        = "ACILIS_TARIHI",
     ) -> pd.DataFrame:
         """
         Assembles all valid per-file DataFrames from the sweep manifest,
@@ -228,7 +230,12 @@ class DataAggregatorAndDeduplicator:
         date_cols         : columns to cast to datetime. Defaults to ocean DATE_COLS.
         float_cols        : columns to cast to float64. Defaults to ocean FLOAT_COLS.
         dedup_key         : column name used for deduplication.
-                            Ocean: 'YUK NO'. Air: 'MAWB NO'.
+                            Ocean and air: 'YUK NO'. Together with the booking
+                            year it identifies one shipment (ADR 022).
+        booking_date_col  : column whose year is the booking year. Cargo numbers
+                            restart every year, so two rows with the same cargo
+                            number and a different booking year are different
+                            shipments and both stay (SHWX-00109).
 
         Files with HasError=True are skipped with a warning.
         Empty DataFrames are skipped silently.
@@ -290,6 +297,27 @@ class DataAggregatorAndDeduplicator:
         )
         combined_df = combined_df[combined_df[dedup_key] != ""]
 
+        # Booking year: the second part of a shipment's identity (ADR 022).
+        # It is the same year Phase 1 uses for shipment_id (ADR 016). A row
+        # with no readable booking date gets no year; Phase 1 stops on it.
+        if booking_date_col not in combined_df.columns:
+            raise PipelineValidationError(
+                f"Aggregator -> Cannot deduplicate: the booking date column "
+                f"'{booking_date_col}' is missing from the combined data."
+            )
+        year_col = "_booking_year"
+        combined_df[year_col] = pd.to_datetime(
+            combined_df[booking_date_col], errors="coerce"
+        ).dt.year
+        no_year = int(combined_df[year_col].isna().sum())
+        if no_year:
+            log.warning(
+                f"Aggregator -> {no_year} row(s) have no readable "
+                f"'{booking_date_col}'. They are deduplicated on {dedup_key} alone "
+                f"and Phase 1 will stop on them."
+            )
+        identity = [year_col, dedup_key]
+
         # Guard the "dedup_key is a primary key" assumption the whole
         # newest-file-wins model depends on. A duplicate WITHIN one file
         # (as opposed to the same key appearing across multiple daily files,
@@ -300,14 +328,14 @@ class DataAggregatorAndDeduplicator:
         # unlikely (dedup_key is treated as a primary key per file), but if
         # it ever happens, log a WARNING instead of losing data silently.
         intra_file_dupes = combined_df[
-            combined_df.duplicated(subset=["Source_Manifest_File", dedup_key], keep=False)
+            combined_df.duplicated(subset=["Source_Manifest_File", *identity], keep=False)
         ]
         if not intra_file_dupes.empty:
             dupe_keys = intra_file_dupes[dedup_key].unique().tolist()
             log.warning(
                 f"Aggregator -> {len(intra_file_dupes)} row(s) share a "
-                f"{dedup_key} with another row IN THE SAME FILE — "
-                f"{dedup_key} is expected to be unique per file. "
+                f"{dedup_key} and booking year with another row IN THE SAME FILE — "
+                f"{dedup_key} is expected to be unique per file and year. "
                 f"Affected {dedup_key} value(s): {dupe_keys}. "
                 f"One row per duplicate will be dropped arbitrarily by the "
                 f"dedup step below."
@@ -321,12 +349,15 @@ class DataAggregatorAndDeduplicator:
             ascending=[False, True],
         )
 
-        # Deduplicate by YUK NO — keep the first (newest) occurrence
-        final_df = combined_df.drop_duplicates(subset=[dedup_key], keep="first").copy()
+        # Deduplicate by booking year + YUK NO — keep the first (newest)
+        # occurrence. YUK NO alone dropped the older-year record whenever a new
+        # year reused a number (SHWX-00109, ADR 022).
+        final_df = combined_df.drop_duplicates(subset=identity, keep="first").copy()
+        final_df = final_df.drop(columns=[year_col])
 
         log.info(
             f"Aggregator -> Deduplication complete. "
-            f"{len(final_df)} unique {dedup_key} row(s) retained."
+            f"{len(final_df)} unique booking year + {dedup_key} row(s) retained."
         )
 
         # Computed column: concatenation of group and branch codes for BI use

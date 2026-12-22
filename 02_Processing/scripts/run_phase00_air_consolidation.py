@@ -15,7 +15,7 @@ structure and intent:
     multi-row title stitching - all handled inside AirFileTransformEngine,
     not here)
   - Passes AIR_EXPECTED_COLUMNS / AIR_INTEGER_COLS / AIR_DATE_COLS /
-    AIR_FLOAT_COLS / AIR_DEDUP_KEY ("MAWB NO") to assemble_and_finalize()
+    AIR_FLOAT_COLS / AIR_DEDUP_KEY ("YUK NO") to assemble_and_finalize()
   - Output file uses PHASE0_AIR_FILE_PREFIX ("Air") instead
     of the ocean prefix, and the sheet is named AIR_TABLE
 
@@ -219,7 +219,7 @@ if __name__ == "__main__":
             # 2. Record any file-level errors into the structured error log.
             harvest_manifest_errors(staged_manifest)
 
-            # 3. Assemble, deduplicate (by MAWB NO), apply business filters,
+            # 3. Assemble, deduplicate (by booking year + YUK NO), apply business filters,
             #    enforce types - using the AIR_* schema constants.
             final_df = DataAggregatorAndDeduplicator.assemble_and_finalize(
                 staged_manifest,
