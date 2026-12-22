@@ -34,6 +34,33 @@ OUTPUT
 """
 
 import sys
+
+# Help first (SHWX-00107). Asking for help must not start a run, so this sits above every
+# import that creates folders or log files. Importing this module from a test skips it.
+if __name__ == "__main__":
+    from script_help import handle_help
+    handle_help("run_phase01_air_obfuscation.py", """\
+run_phase01_air_obfuscation.py - Phase 1, air: obfuscate and validate
+
+What it does  Takes the newest Phase 0 air workbook, replaces every real value with
+              its decoy through the conversion tables, builds the shipment_id and
+              renames the columns to their final English names.
+Reads         02_Processing/phase0_output/Air-YYYYMMDD.xlsx  (the newest one)
+              02_Processing/obfuscation/ConversionTable-*.csv
+Writes        02_Processing/phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
+              (every run gets its own file)
+              02_Processing/logs/
+Database      Not used.
+Arguments     None. Start it with:
+                  python3 run_phase01_air_obfuscation.py
+Stops when    The newest Phase 0 file was saved before the newest source export (run
+              Phase 0 again), or a value has no entry in its conversion table. The column and value are
+              written to 02_Processing/logs/pipeline-error-log.csv and no output file
+              is written. Fix the conversion table (both copies), then run it again.
+Next step     python3 run_phase02_air_load.py --air-file <the Air xlsx> --dry-run
+""")
+
+import sys
 from pathlib import Path
 from datetime import datetime
 
@@ -86,6 +113,21 @@ def find_latest_phase0_air_file() -> Path:
             f"Run Phase 0 (air) first."
         )
     return candidates[-1]
+
+
+def stop_if_phase0_is_out_of_date() -> None:
+    """Phase 0 must run again when a raw export arrived after it was written (SHWX-00107)."""
+    from config import SOURCE_AIR
+    from input_freshness import newest_source_export, stop_if_older
+    try:
+        source = find_latest_phase0_air_file()
+    except FileNotFoundError:
+        return  # reported inside the run, with its own message
+    stop_if_older(
+        source, newest_source_export(SOURCE_AIR),
+        what="The newest Phase 0 air file", newer_what="Newest source export",
+        earlier_step="run_phase00_air_consolidation.py",
+    )
 
 
 def write_flat_excel(df: pd.DataFrame, output_dir: Path, source_path: Path, run_timestamp: datetime) -> Path:
@@ -146,6 +188,8 @@ if __name__ == "__main__":
         apply_air_output_stage_rename,
         generate_shipment_id,
     )
+
+    stop_if_phase0_is_out_of_date()
 
     log.info("=" * 60)
     log.info(f"SHIPPINGWORX PHASE 1 -- AIR OBFUSCATION  {RUN_START.strftime('%Y-%m-%d %H:%M:%S')}")

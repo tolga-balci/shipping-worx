@@ -105,7 +105,7 @@ class Harness:
         self.conn.autocommit = True
         self.cur = self.conn.cursor()
         self.cur.execute(schema_sql())
-        for name in ("run_phase02_ocean_fcl_lcl_load.py", "shipment_load_helpers.py"):
+        for name in ("run_phase02_ocean_fcl_lcl_load.py", "shipment_load_helpers.py", "script_help.py", "input_freshness.py"):
             shutil.copy(SCRIPTS / name, workdir / name)
 
     def stop(self):
@@ -145,7 +145,7 @@ class Harness:
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
         command = [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
                    "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
-                   "--initiated-by", "test"]
+                   "--initiated-by", "test", "--yes"]
         if dry_run:
             command.append("--dry-run")
         result = subprocess.run(command, cwd=self.workdir, env=env, capture_output=True, text=True)

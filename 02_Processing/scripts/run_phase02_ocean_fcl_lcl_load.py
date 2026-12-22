@@ -82,6 +82,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_help import FriendlyParser, confirm_or_exit, parse_or_show_help
 from shipment_load_helpers import (
     LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
 )
@@ -170,9 +171,87 @@ class CollisionError(RuntimeError):
     """Raised on an ADR 016 shipment_id collision -- see shipment_load_helpers.py."""
 
 
+OCEAN_DESCRIPTION = """Load one Phase 2 ocean FCL/LCL CSV pair into fact.ocean_fcl_shipments and
+fact.ocean_lcl_shipments.
+
+Run it after run_phase02_ocean_fcl_lcl_split.py, once you have reviewed the two CSV
+files. Every check on both files runs first. Then every shipment_id named in either
+file is deleted from both tables and both files are inserted, in one transaction
+(ADR 020). If anything fails, nothing is changed and the reasons are printed in
+plain words.
+
+The database login comes from DB_HOST, DB_PORT, DB_NAME, DB_USER and DB_PASSWORD
+(environment variables or a local .env file)."""
+
+OCEAN_EPILOG = """Example. Rehearse first; nothing is kept:
+  python3 run_phase02_ocean_fcl_lcl_load.py \\
+      --fcl-file ../phase2_output/Ocean-FCL-YYYY-MM-DD-HH-MM.csv \\
+      --lcl-file ../phase2_output/Ocean-LCL-YYYY-MM-DD-HH-MM.csv --dry-run
+
+Then the real load: the same command without --dry-run. It first asks whether you ran
+the split, and only a y continues. Scripts and tests add --yes to skip the question.
+
+Rules
+  - Use the FCL and LCL file of the same split run (the same date and time in both names).
+  - A file saved before the newest Phase 1 ocean file is refused: run the split again.
+  - A file from an earlier calendar day than the data already loaded is refused.
+    A same-day re-run is allowed (ADR 021).
+  - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
+Full run order: 07_Documentation/Run Guide.md"""
+
+
+def stop_if_inputs_are_out_of_date(args: argparse.Namespace) -> None:
+    """Refuse files that are not from one split run, or older than the newest Phase 1 file (SHWX-00107)."""
+    from input_freshness import describe_if_older, describe_if_pair_differs, newest_saved
+
+    problems = []
+    pair = describe_if_pair_differs(args.fcl_file.name, args.lcl_file.name)
+    if pair:
+        problems.append(pair)
+    newest_phase1 = newest_saved(Path(__file__).resolve().parents[1] / "phase1_output", "Ocean-*.xlsx")
+    for path, label in ((args.fcl_file, "FCL file"), (args.lcl_file, "LCL file")):
+        message = describe_if_older(
+            path, newest_phase1, what=f"The {label}", newer_what="Newest Phase 1 ocean file",
+            earlier_step="run_phase02_ocean_fcl_lcl_split.py",
+        )
+        if message:
+            problems.append(message)
+    if problems:
+        print("\n\n".join(problems), file=sys.stderr)
+        sys.exit(1)
+
+
+def confirm_real_load(args: argparse.Namespace) -> None:
+    """A real load asks once whether the split ran. A rehearsal never asks."""
+    if args.dry_run:
+        return
+    from datetime import datetime
+
+    def described(path: Path) -> str:
+        if not path.exists():
+            return f"{path.name}  (file not found yet)"
+        return f"{path.name}  (saved {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d %H:%M})"
+
+    confirm_or_exit([
+        "",
+        "This is a REAL load into the database, not a rehearsal.",
+        f"  FCL file: {described(args.fcl_file)}",
+        f"  LCL file: {described(args.lcl_file)}",
+        "",
+        "This script assumes both files were written together by",
+        "run_phase02_ocean_fcl_lcl_split.py and that you reviewed them.",
+        "Files from different split runs, or files that were never split, pollute the fact tables.",
+        "",
+        "Press y if you ran the split and reviewed both files.",
+        "Press n (or Enter) to stop, then run the split first.",
+    ], args.yes)
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Load a phase2_output/ FCL/LCL CSV pair into the fact tables."
+    parser = FriendlyParser(
+        description=OCEAN_DESCRIPTION,
+        epilog=OCEAN_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--fcl-file", required=True, type=Path,
@@ -194,10 +273,15 @@ def parse_args() -> argparse.Namespace:
         help="After the readable failure report, also show the Python traceback.",
     )
     parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the question that asks whether the earlier step ran. For scripts "
+             "and tests only. A rehearsal (--dry-run) never asks.",
+    )
+    parser.add_argument(
         "--initiated-by", default=os.environ.get("USER", "unknown"),
         help="Recorded in metadata.etl_runs.initiated_by. Defaults to $USER.",
     )
-    return parser.parse_args()
+    return parse_or_show_help(parser)
 
 
 def db_config_from_env() -> dict:
@@ -364,7 +448,9 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
 
 def main() -> None:
     args = parse_args()
+    stop_if_inputs_are_out_of_date(args)
     db_config = db_config_from_env()
+    confirm_real_load(args)
 
     conn = psycopg2.connect(**db_config)
     conn.autocommit = False

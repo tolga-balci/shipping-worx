@@ -23,6 +23,31 @@ See container_split.py for the split rules and ADR 020 for how the
 loader replaces a shipment across both tables.
 """
 
+import sys
+
+# Help first (SHWX-00107). Asking for help must not start a run, so this sits above every
+# import that creates folders or log files. Importing this module from a test skips it.
+if __name__ == "__main__":
+    from script_help import handle_help
+    handle_help("run_phase02_ocean_fcl_lcl_split.py", """\
+run_phase02_ocean_fcl_lcl_split.py - Phase 2, ocean: split into FCL and LCL files
+
+What it does  Takes the newest Phase 1 ocean workbook, splits every row into whole
+              containers (FCL) and part containers (LCL), and resolves the container
+              code. A shipment can appear in both files; that is valid.
+Reads         02_Processing/phase1_output/Ocean-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
+              (the newest by the run time in the file name)
+Writes        02_Processing/phase2_output/Ocean-FCL-<run date and time>.csv
+              02_Processing/phase2_output/Ocean-LCL-<run date and time>.csv
+Database      Never touched. It only writes files, so you can review them before a load.
+Arguments     None. Start it with:
+                  python3 run_phase02_ocean_fcl_lcl_split.py
+Stops when    The newest Phase 1 file was saved before the newest Phase 0 file (run
+              Phase 1 again), or a container type has no known container code.
+Next step     Review the two CSV files, then rehearse the load:
+                  python3 run_phase02_ocean_fcl_lcl_load.py --fcl-file <FCL csv> --lcl-file <LCL csv> --dry-run
+""")
+
 import re
 import sys
 from datetime import datetime
@@ -32,7 +57,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from container_split import UnknownContainerTypeError, split_fcl_lcl
+from input_freshness import newest_saved, stop_if_older
 
+PHASE0_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "phase0_output"
 PHASE1_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "phase1_output"
 PHASE2_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "phase2_output"
 
@@ -208,6 +235,12 @@ def split_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 def main() -> None:
     source_path = find_latest_phase1_ocean_xlsx()
+    # Stop when Phase 0 was run again after this Phase 1 file was written (SHWX-00107).
+    stop_if_older(
+        source_path, newest_saved(PHASE0_OUTPUT_DIR, "Ocean-*.xlsx"),
+        what="The newest Phase 1 ocean file", newer_what="Newest Phase 0 ocean file",
+        earlier_step="run_phase01_ocean_obfuscation.py",
+    )
     print(f"Reading: {source_path}")
 
     df = pd.read_excel(source_path)

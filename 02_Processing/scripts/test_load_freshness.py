@@ -115,7 +115,7 @@ class Harness:
         self.conn.autocommit = True
         self.cur = self.conn.cursor()
         self.cur.execute(schema_sql())
-        for name in (OCEAN_LOADER, AIR_LOADER, "shipment_load_helpers.py"):
+        for name in (OCEAN_LOADER, AIR_LOADER, "shipment_load_helpers.py", "script_help.py", "input_freshness.py"):
             shutil.copy(SCRIPTS / name, workdir / name)
 
     def stop(self):
@@ -160,7 +160,7 @@ class Harness:
                        "--lcl-file", str(paths["ocean LCL"])]
         env = {**os.environ, "DB_HOST": str(self.workdir), "DB_PORT": "5432",
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
-        result = subprocess.run([sys.executable, *command, "--initiated-by", "test"],
+        result = subprocess.run([sys.executable, *command, "--initiated-by", "test", "--yes"],
                                 cwd=self.workdir, env=env, capture_output=True, text=True)
         return result.returncode == 0, "from an earlier day than" in result.stderr
 

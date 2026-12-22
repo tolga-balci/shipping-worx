@@ -56,6 +56,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_help import FriendlyParser, confirm_or_exit, parse_or_show_help
 from shipment_load_helpers import (
     LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
 )
@@ -119,13 +120,80 @@ class CollisionError(RuntimeError):
     """Raised on an ADR 016 shipment_id collision -- see shipment_load_helpers.py."""
 
 
+AIR_DESCRIPTION = """Load one Phase 1 air workbook into fact.air_shipments.
+
+Run it after run_phase01_air_obfuscation.py. Every check runs first. Then every
+shipment_id in the file is deleted from the table and the file is inserted, in one
+transaction. If anything fails, nothing is changed and the reasons are printed in
+plain words.
+
+The database login comes from DB_HOST, DB_PORT, DB_NAME, DB_USER and DB_PASSWORD
+(environment variables or a local .env file)."""
+
+AIR_EPILOG = """Example. Rehearse first; nothing is kept:
+  python3 run_phase02_air_load.py \\
+      --air-file ../phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx --dry-run
+
+Then the real load: the same command without --dry-run. It first asks whether you ran
+Phase 0 and Phase 1 for air, and only a y continues. Scripts and tests add --yes to skip it.
+
+Rules
+  - A file saved before the newest Phase 0 air file is refused: run Phase 1 for air again.
+  - A file from an earlier calendar day than the data already loaded is refused.
+    A same-day re-run is allowed (ADR 021).
+  - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
+Full run order: 07_Documentation/Run Guide.md"""
+
+
+def stop_if_inputs_are_out_of_date(args: argparse.Namespace) -> None:
+    """Refuse an air file that was saved before the newest Phase 0 air file (SHWX-00107)."""
+    from input_freshness import newest_saved, stop_if_older
+
+    stop_if_older(
+        args.air_file, newest_saved(Path(__file__).resolve().parents[1] / "phase0_output", "Air-*.xlsx"),
+        what="The air file", newer_what="Newest Phase 0 air file",
+        earlier_step="run_phase01_air_obfuscation.py",
+    )
+
+
+def confirm_real_load(args: argparse.Namespace) -> None:
+    """A real load asks once whether the Phase 1 step ran. A rehearsal never asks."""
+    if args.dry_run:
+        return
+    from datetime import datetime
+
+    if args.air_file.exists():
+        described = f"{args.air_file.name}  (saved {datetime.fromtimestamp(args.air_file.stat().st_mtime):%Y-%m-%d %H:%M})"
+    else:
+        described = f"{args.air_file.name}  (file not found yet)"
+    confirm_or_exit([
+        "",
+        "This is a REAL load into the database, not a rehearsal.",
+        f"  Air file: {described}",
+        "",
+        "This script assumes the file is the Phase 1 air workbook written by",
+        "run_phase01_air_obfuscation.py from the current Phase 0 air output, and that you reviewed it.",
+        "A file from an earlier step, or one that was edited by hand, pollutes the fact table.",
+        "",
+        "Press y if you ran Phase 0 and Phase 1 for air and reviewed the file.",
+        "Press n (or Enter) to stop, then run the earlier steps first.",
+    ], args.yes)
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Load a phase1_output/ Air .xlsx directly into fact.air_shipments."
+    parser = FriendlyParser(
+        description=AIR_DESCRIPTION,
+        epilog=AIR_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--air-file", required=True, type=Path,
         help="Path to the Phase 1 Air-*.xlsx file to load (explicit -- no auto-pick).",
+    )
+    parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the question that asks whether the earlier step ran. For scripts "
+             "and tests only. A rehearsal (--dry-run) never asks.",
     )
     parser.add_argument(
         "--initiated-by", default=os.environ.get("USER", "unknown"),
@@ -140,7 +208,7 @@ def parse_args() -> argparse.Namespace:
         help="Run every check (freshness, collisions) and report what "
              "would happen, but roll back instead of committing.",
     )
-    return parser.parse_args()
+    return parse_or_show_help(parser)
 
 
 def db_config_from_env() -> dict:
@@ -239,7 +307,9 @@ def check_collisions(cur, df: pd.DataFrame) -> None:
 
 def main() -> None:
     args = parse_args()
+    stop_if_inputs_are_out_of_date(args)
     db_config = db_config_from_env()
+    confirm_real_load(args)
 
     conn = psycopg2.connect(**db_config)
     conn.autocommit = False
