@@ -1320,9 +1320,8 @@ ALICI_RENAMES = _load_business_filter("consignee_rename")
 #   Data starts: Row 2
 #
 # AIR DEDUPLICATION KEY
-#   Air deduplicates on MAWB NO (Master Air Waybill number),
-#   the unique shipment identifier in air freight.
-#   Ocean deduplicates on YUK NO.
+#   Superseded: air and ocean both deduplicate on booking year + YUK NO
+#   (see AIR_DEDUP_KEY below and ADR 022). MAWB NO groups several shipments.
 #
 # COLUMN NOTES FROM REAL FILES
 #   Headers contain embedded newlines (e.g. "SEFER\nTARIHI") which the
@@ -1381,6 +1380,9 @@ AIR_OPTIONAL_COLUMNS = [
 # YUK NO is air's actual per-shipment unique identifier — same role it
 # plays for ocean. Passed to assemble_and_finalize() by whichever runner
 # handles air files.
+#
+# YUK NO restarts every year, so Phase 0 deduplicates on booking year + YUK NO
+# (ADR 022, SHWX-00109); the year comes from ACILIS_TARIHI.
 AIR_DEDUP_KEY = "YUK NO"
 
 AIR_INTEGER_COLS = ["YUK NO", "POZISYON NO", "IS TIPI", "OPERASYON SUBE KODU"]

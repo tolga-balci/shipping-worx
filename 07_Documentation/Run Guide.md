@@ -92,6 +92,7 @@ Each run writes its own timestamped log to `02_Processing/logs/`. Hard fails and
 ```bash
 python3 test_script_help.py          # help and argument handling, no database
 python3 test_input_freshness.py      # out-of-date input checks, no database
+python3 test_phase0_dedup.py         # Phase 0 duplicate handling, no database
 python3 test_container_split.py
 python3 test_container_type_gate.py
 python3 test_shipment_load_safety.py # starts a throwaway PostgreSQL cluster

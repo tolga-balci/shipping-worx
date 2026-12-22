@@ -3,16 +3,18 @@
 -- check the result first.
 --
 -- WHY: a load replaces only the shipments named in its files (ADR 020), so a shipment that
--- left the ERP export, or came back under a new position number, stays in the tables.
+-- left the ERP export, or was dropped by Phase 0, stays in the tables.
 -- After the December reload, 47 September rows were such leftovers. This script removes 44.
---   24 shipments: the same cargo is loaded again under a new position_id (double count)
+--   24 shipments: valid 2025 shipments. A 2026 shipment reuses their cargo number and Phase 0
+--                 kept only the 2026 one (cargo numbers restart every year). They were removed by
+--                 mistake; they return once Phase 0 is fixed (SHWX-00109, ADR 022) and the loads are rerun.
 --   18 shipments: Phase 0 now drops them (no workable container size data)
 --    2 shipments: the newest ERP record has a cancelled route
 -- NOT removed (known exceptions of ADR 019; Tolga decided in 2026-09 to leave them alone, decision O11): cargo 7526, 7527 and 7528 (shipment_id
 -- 20260752606967, 20260752707173, 20260752806974).
 --
 -- This is a one-off correction of loaded values (an exception to "fix at the source and
--- re-run"); running it approves the exception. The lasting fix is SHWX-00105.
+-- re-run"); running it approves the exception. Lasting fixes: SHWX-00105 (loader report) and SHWX-00109 (Phase 0).
 --
 -- Scope, checked read-only on 2026-12-22 (all 44 shipments sit in exactly one table):
 --   27 rows in fact.ocean_fcl_shipments, 17 rows in fact.ocean_lcl_shipments.
@@ -22,7 +24,7 @@ BEGIN;
 CREATE TEMP TABLE stale_shipment (shipment_id bigint PRIMARY KEY) ON COMMIT DROP;
 
 INSERT INTO stale_shipment (shipment_id) VALUES
-    -- 24 cargos reloaded under a new position_id (2025 bookings: 20251...)
+    -- 24 valid 2025 shipments whose cargo number a 2026 shipment reuses (2025 bookings: 20251...)
     (20251166511729), (20251167710682), (20251171010612), (20251171910472),
     (20251172610589), (20251173310593), (20251173410571), (20251193811829),
     (20251215011778), (20251238310586), (20251256910774), (20251264411337),
