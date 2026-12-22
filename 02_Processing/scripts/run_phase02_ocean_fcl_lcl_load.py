@@ -82,6 +82,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_help import FriendlyParser, parse_or_show_help
 from shipment_load_helpers import (
     LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
 )
@@ -170,9 +171,38 @@ class CollisionError(RuntimeError):
     """Raised on an ADR 016 shipment_id collision -- see shipment_load_helpers.py."""
 
 
+OCEAN_DESCRIPTION = """Load one Phase 2 ocean FCL/LCL CSV pair into fact.ocean_fcl_shipments and
+fact.ocean_lcl_shipments.
+
+Run it after run_phase02_ocean_fcl_lcl_split.py, once you have reviewed the two CSV
+files. Every check on both files runs first. Then every shipment_id named in either
+file is deleted from both tables and both files are inserted, in one transaction
+(ADR 020). If anything fails, nothing is changed and the reasons are printed in
+plain words.
+
+The database login comes from DB_HOST, DB_PORT, DB_NAME, DB_USER and DB_PASSWORD
+(environment variables or a local .env file)."""
+
+OCEAN_EPILOG = """Example. Rehearse first; nothing is kept:
+  python3 run_phase02_ocean_fcl_lcl_load.py \\
+      --fcl-file ../phase2_output/Ocean-FCL-YYYY-MM-DD-HH-MM.csv \\
+      --lcl-file ../phase2_output/Ocean-LCL-YYYY-MM-DD-HH-MM.csv --dry-run
+
+Then the real load: the same command without --dry-run.
+
+Rules
+  - Use the FCL and LCL file of the same split run.
+  - A file from an earlier calendar day than the data already loaded is refused.
+    A same-day re-run is allowed (ADR 021).
+  - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
+Full run order: 07_Documentation/Run Guide.md"""
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Load a phase2_output/ FCL/LCL CSV pair into the fact tables."
+    parser = FriendlyParser(
+        description=OCEAN_DESCRIPTION,
+        epilog=OCEAN_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--fcl-file", required=True, type=Path,
@@ -197,7 +227,7 @@ def parse_args() -> argparse.Namespace:
         "--initiated-by", default=os.environ.get("USER", "unknown"),
         help="Recorded in metadata.etl_runs.initiated_by. Defaults to $USER.",
     )
-    return parser.parse_args()
+    return parse_or_show_help(parser)
 
 
 def db_config_from_env() -> dict:

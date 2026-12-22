@@ -51,6 +51,33 @@ OUTPUT
 """
 
 import sys
+
+# Help first (SHWX-00107). Asking for help must not start a run, so this sits above every
+# import that creates folders or log files. Importing this module from a test skips it.
+if __name__ == "__main__":
+    from script_help import handle_help
+    handle_help("run_phase01_ocean_obfuscation.py", """\
+run_phase01_ocean_obfuscation.py - Phase 1, ocean: obfuscate and validate
+
+What it does  Takes the newest Phase 0 ocean workbook, replaces every real value with
+              its decoy through the conversion tables, resolves the container type
+              to an ISO 6346 code, builds the shipment_id and renames the columns to
+              their final English names.
+Reads         02_Processing/phase0_output/Ocean-YYYYMMDD.xlsx  (the newest one)
+              02_Processing/obfuscation/ConversionTable-*.csv
+Writes        02_Processing/phase1_output/Ocean-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
+              (every run gets its own file)
+              02_Processing/logs/
+Database      Not used.
+Arguments     None. Start it with:
+                  python3 run_phase01_ocean_obfuscation.py
+Stops when    A value has no entry in its conversion table. The column and value are
+              written to 02_Processing/logs/pipeline-error-log.csv and no output file
+              is written. Fix the conversion table (both copies), then run it again.
+Next step     python3 run_phase02_ocean_fcl_lcl_split.py
+""")
+
+import sys
 from pathlib import Path
 from datetime import datetime
 

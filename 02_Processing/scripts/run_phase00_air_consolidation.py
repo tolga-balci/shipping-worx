@@ -61,6 +61,30 @@ OUTPUT
 """
 
 import sys
+
+# Help first (SHWX-00107). Asking for help must not start a run, so this sits above every
+# import that creates folders or log files. Importing this module from a test skips it.
+if __name__ == "__main__":
+    from script_help import handle_help
+    handle_help("run_phase00_air_consolidation.py", """\
+run_phase00_air_consolidation.py - Phase 0, air: consolidate the raw ERP exports
+
+What it does  Sweeps every air export in the incoming folder, checks the columns,
+              removes duplicates (the newest file wins for a repeated shipment),
+              applies the business filters and writes one flat workbook. It is a
+              full sweep every time, not a daily append.
+Reads         01_Ingestion/Raw/air/incoming/  (.xls and .xlsx exports)
+Writes        02_Processing/phase0_output/Air-YYYYMMDD.xlsx
+              (a second run on the same day overwrites it)
+              02_Processing/logs/  (run log, and pipeline-error-log.csv for warnings)
+Database      Not used.
+Arguments     None. Start it with:
+                  python3 run_phase00_air_consolidation.py
+Stops when    A source file has missing or unexpected columns. The log names the reason.
+Next step     python3 run_phase01_air_obfuscation.py
+""")
+
+import sys
 from pathlib import Path
 from datetime import datetime
 

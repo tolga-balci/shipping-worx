@@ -23,6 +23,30 @@ See container_split.py for the split rules and ADR 020 for how the
 loader replaces a shipment across both tables.
 """
 
+import sys
+
+# Help first (SHWX-00107). Asking for help must not start a run, so this sits above every
+# import that creates folders or log files. Importing this module from a test skips it.
+if __name__ == "__main__":
+    from script_help import handle_help
+    handle_help("run_phase02_ocean_fcl_lcl_split.py", """\
+run_phase02_ocean_fcl_lcl_split.py - Phase 2, ocean: split into FCL and LCL files
+
+What it does  Takes the newest Phase 1 ocean workbook, splits every row into whole
+              containers (FCL) and part containers (LCL), and resolves the container
+              code. A shipment can appear in both files; that is valid.
+Reads         02_Processing/phase1_output/Ocean-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
+              (the newest by the run time in the file name)
+Writes        02_Processing/phase2_output/Ocean-FCL-<run date and time>.csv
+              02_Processing/phase2_output/Ocean-LCL-<run date and time>.csv
+Database      Never touched. It only writes files, so you can review them before a load.
+Arguments     None. Start it with:
+                  python3 run_phase02_ocean_fcl_lcl_split.py
+Stops when    A container type has no known container code. The message names it.
+Next step     Review the two CSV files, then rehearse the load:
+                  python3 run_phase02_ocean_fcl_lcl_load.py --fcl-file <FCL csv> --lcl-file <LCL csv> --dry-run
+""")
+
 import re
 import sys
 from datetime import datetime

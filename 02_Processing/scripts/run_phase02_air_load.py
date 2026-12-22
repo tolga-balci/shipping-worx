@@ -56,6 +56,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_help import FriendlyParser, parse_or_show_help
 from shipment_load_helpers import (
     LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
 )
@@ -119,9 +120,34 @@ class CollisionError(RuntimeError):
     """Raised on an ADR 016 shipment_id collision -- see shipment_load_helpers.py."""
 
 
+AIR_DESCRIPTION = """Load one Phase 1 air workbook into fact.air_shipments.
+
+Run it after run_phase01_air_obfuscation.py. Every check runs first. Then every
+shipment_id in the file is deleted from the table and the file is inserted, in one
+transaction. If anything fails, nothing is changed and the reasons are printed in
+plain words.
+
+The database login comes from DB_HOST, DB_PORT, DB_NAME, DB_USER and DB_PASSWORD
+(environment variables or a local .env file)."""
+
+AIR_EPILOG = """Example. Rehearse first; nothing is kept:
+  python3 run_phase02_air_load.py \\
+      --air-file ../phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx --dry-run
+
+Then the real load: the same command without --dry-run.
+
+Rules
+  - A file from an earlier calendar day than the data already loaded is refused.
+    A same-day re-run is allowed (ADR 021).
+  - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
+Full run order: 07_Documentation/Run Guide.md"""
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Load a phase1_output/ Air .xlsx directly into fact.air_shipments."
+    parser = FriendlyParser(
+        description=AIR_DESCRIPTION,
+        epilog=AIR_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--air-file", required=True, type=Path,
@@ -140,7 +166,7 @@ def parse_args() -> argparse.Namespace:
         help="Run every check (freshness, collisions) and report what "
              "would happen, but roll back instead of committing.",
     )
-    return parser.parse_args()
+    return parse_or_show_help(parser)
 
 
 def db_config_from_env() -> dict:

@@ -1,0 +1,89 @@
+# Run Guide
+
+Which script to run, in which order, what each one reads and writes, and what to check before the next step. Every `run_phase*.py` script prints its own help with `--help`, and asking for help never starts a run.
+
+Run all commands from `02_Processing/scripts/`. Ocean and air are separate chains and can run in any order relative to each other. Within one chain the order is fixed.
+
+## Run Order
+
+| Step | Script | Reads | Writes | Database |
+|---|---|---|---|---|
+| 1 | `run_phase00_ocean_consolidation.py` | `01_Ingestion/Raw/ocean/incoming/` | `phase0_output/Ocean-YYYYMMDD.xlsx` | Not used |
+| 2 | `run_phase01_ocean_obfuscation.py` | Newest Phase 0 ocean workbook, the conversion tables | `phase1_output/Ocean-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx` | Not used |
+| 3 | `run_phase02_ocean_fcl_lcl_split.py` | Newest Phase 1 ocean workbook | `phase2_output/Ocean-FCL-<run time>.csv` and `Ocean-LCL-<run time>.csv` | Not used |
+| 4 | `run_phase02_ocean_fcl_lcl_load.py` | One FCL file and one LCL file, named on the command line | `fact.ocean_fcl_shipments`, `fact.ocean_lcl_shipments` | Writes |
+| 1 | `run_phase00_air_consolidation.py` | `01_Ingestion/Raw/air/incoming/` | `phase0_output/Air-YYYYMMDD.xlsx` | Not used |
+| 2 | `run_phase01_air_obfuscation.py` | Newest Phase 0 air workbook, the conversion tables | `phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx` | Not used |
+| 3 | `run_phase02_air_load.py` | One Phase 1 air workbook, named on the command line | `fact.air_shipments` | Writes |
+
+Steps 1 to 3 of the ocean chain never touch the database. Only the two loaders write to it, and they are started by hand with explicit file names. They never pick a file on their own.
+
+## Ocean Chain
+
+```bash
+python3 run_phase00_ocean_consolidation.py
+python3 run_phase01_ocean_obfuscation.py
+python3 run_phase02_ocean_fcl_lcl_split.py
+# review the two CSV files in ../phase2_output/, then rehearse the load:
+python3 run_phase02_ocean_fcl_lcl_load.py \
+    --fcl-file ../phase2_output/Ocean-FCL-YYYY-MM-DD-HH-MM.csv \
+    --lcl-file ../phase2_output/Ocean-LCL-YYYY-MM-DD-HH-MM.csv --dry-run
+# the same command without --dry-run is the real load
+```
+
+| After step | Check before moving on |
+|---|---|
+| 1 | The log reports the rows written, and `pipeline-error-log.csv` has no new hard fail |
+| 2 | An output file with the new run time exists. A missing file means a value had no conversion table entry |
+| 3 | Both CSV files exist. A shipment may appear in both, which is valid |
+| 4 | The load report says what it deleted and inserted, and the run shows as success in `metadata.etl_runs` |
+
+## Air Chain
+
+```bash
+python3 run_phase00_air_consolidation.py
+python3 run_phase01_air_obfuscation.py
+python3 run_phase02_air_load.py --air-file ../phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx --dry-run
+# the same command without --dry-run is the real load
+```
+
+The air loader reads the Phase 1 workbook directly. No CSV export is needed.
+
+## The Loaders
+
+- **Rehearse first.** `--dry-run` runs every check, delete and insert, prints what would change, then rolls everything back. The attempt is recorded in `metadata.etl_runs` as `dry_run`.
+- **Database login.** `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`, from the environment or a local `.env` file.
+- **One transaction.** Every check runs first. A failure changes nothing and prints the reasons in plain words. `--debug` adds the Python traceback.
+- **Replacement.** Every `shipment_id` named in the files is deleted from both ocean tables before the insert, so a shipment moves cleanly between FCL and LCL (ADR 020). A shipment that is missing from a newer file is not removed.
+- **Freshness.** A file from an earlier calendar day than the data already loaded is refused. A same-day re-run is allowed (ADR 021).
+- **Record.** Every attempt, failed and dry runs included, is recorded in `metadata.etl_runs` and `metadata.etl_files`.
+
+## When a Run Stops
+
+The pipeline fails fast and is fixed at the source, then run again. Nothing is edited by hand in an output file or in the database.
+
+| Where | What stops it | Where the reason is |
+|---|---|---|
+| Phase 0 | Missing or unexpected source columns, or a positive container count without a container type (ADR 019) | The run log and `pipeline-error-log.csv` in `02_Processing/logs/` |
+| Phase 1 | A value with no entry in its conversion table | `pipeline-error-log.csv`, with the column and value. Fix the conversion table in both copies, then run again |
+| Split | A container type without a known container code | The message on screen |
+| Load | A failed check on the files or the database | The message on screen, and the notes of the run in `metadata.etl_runs` |
+
+A one-off correction of loaded data is written as a numbered SQL script in `03_Database/Procedures/`. The project owner runs it in the pgAdmin Query Tool and checks the result before committing.
+
+## Logs
+
+Each run writes its own timestamped log to `02_Processing/logs/`. Hard fails and warnings are also added to `pipeline-error-log.csv` in the same folder.
+
+## Tests
+
+```bash
+python3 test_script_help.py          # help and argument handling, no database
+python3 test_container_split.py
+python3 test_container_type_gate.py
+python3 test_shipment_load_safety.py # starts a throwaway PostgreSQL cluster
+python3 test_ocean_load_replace.py   # starts a throwaway PostgreSQL cluster
+python3 test_load_freshness.py       # starts a throwaway PostgreSQL cluster
+```
+
+The cluster tests need `initdb` and `pg_ctl`. They never connect to `shipping_worx`.
