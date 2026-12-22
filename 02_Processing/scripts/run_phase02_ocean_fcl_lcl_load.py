@@ -82,7 +82,9 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from shipment_load_helpers import LoadDecision, check_shipment_load_safety
+from shipment_load_helpers import (
+    LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
+)
 
 FCL_TABLE = "fact.ocean_fcl_shipments"
 LCL_TABLE = "fact.ocean_lcl_shipments"
@@ -186,6 +188,10 @@ def parse_args() -> argparse.Namespace:
              "what would change, then roll everything back. The run is recorded "
              "in metadata.etl_runs as 'dry_run'; no fact row and no "
              "metadata.etl_files row is kept (SHWX-00093).",
+    )
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="After the readable failure report, also show the Python traceback.",
     )
     parser.add_argument(
         "--initiated-by", default=os.environ.get("USER", "unknown"),
@@ -313,6 +319,14 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
         max_timestamps.append(incoming_max_ts)
     check_collisions(cur, frames)
 
+    # Data problems the database would otherwise report one at a time, as a
+    # Python error: collect them all, in plain words, before anything is written.
+    problems = []
+    for df, (_, table, columns, _, _) in zip(frames, targets):
+        problems += find_data_problems(cur, table, df, columns)
+    if problems:
+        raise LoadRefused(problems)
+
     # 2. Delete the union of both files' shipment_ids from both tables.
     shipment_ids = sorted(
         {int(i) for df in frames for i in df["shipment_id"].unique()}
@@ -404,20 +418,26 @@ def main() -> None:
 
     except Exception as exc:
         conn.rollback()  # undoes the FCL/LCL DELETE/INSERT and this run's etl_files rows
+        reasons = explain_failure(exc)
         cur.execute(
             "UPDATE metadata.etl_runs "
             "SET run_end_ts = now(), status = 'failed', "
-            "    notes = notes || ' | ERROR: ' || %s "
+            "    notes = notes || ' | FAILED: ' || %s "
             "WHERE run_id = %s",
-            (str(exc), run_id),
+            (" ; ".join(reasons), run_id),
         )
         conn.commit()
         print(
-            f"\nLoad FAILED, rolled back all data changes "
-            f"(run {run_id} recorded as failed): {exc}",
+            f"\nLOAD FAILED -- no data was changed (run {run_id} recorded as failed).\n"
+            f"Reason(s):",
             file=sys.stderr,
         )
-        raise
+        for number, reason in enumerate(reasons, start=1):
+            print(f"  {number}. {reason}", file=sys.stderr)
+        print("Fix the cause at the source, then run again.", file=sys.stderr)
+        if args.debug:
+            raise
+        sys.exit(1)
 
     finally:
         cur.close()
@@ -425,4 +445,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:  # only reached for a failure before the run record exists
+        if "--debug" in sys.argv:
+            raise
+        print("\nLOAD FAILED before it started -- nothing was changed.\nReason(s):", file=sys.stderr)
+        for number, reason in enumerate(explain_failure(exc), start=1):
+            print(f"  {number}. {reason}", file=sys.stderr)
+        sys.exit(1)
