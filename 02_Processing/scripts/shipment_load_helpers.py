@@ -1,15 +1,14 @@
 """
 File: shipment_load_helpers.py
-Layer: 02_Processing / Load-step helper (future Phase 2)
+Layer: 02_Processing / Load-step helper (Phase 2)
 Responsibility: shipment_id collision-safety check, per ADR 016's
                 Load-time collision detection note (added 2026-09-09).
 
-NOT YET WIRED INTO A REAL LOAD SCRIPT -- fact.ocean_shipments/
-fact.air_shipments don't exist yet (DDL still pending as of 2026-09-18).
-This module is standalone and testable against ANY table with
-shipment_id/cargo_id/position_id columns -- exercised 2026-09-18
-against scratch.shipment_load_test, a throwaway table, NOT the real
-fact table. Move/rename into the real load script once that DDL exists.
+Used by both loaders, run_phase02_ocean_fcl_lcl_load.py (against both
+ocean tables, ADR 020) and run_phase02_air_load.py. The module works
+against ANY table with shipment_id/cargo_id/position_id columns.
+test_shipment_load_safety.py exercises it on a throwaway PostgreSQL
+cluster, never on the real database.
 """
 
 from enum import Enum
@@ -46,15 +45,11 @@ def check_shipment_load_safety(
         function's job stops at DETECTING the collision, not resolving
         it.
 
-    table_name is parameterized (not hardcoded to fact.ocean_shipments/
-    fact.air_shipments) since those tables don't exist yet as of
-    2026-09-18 -- deliberately designed and tested against
-    scratch.shipment_load_test first, per Tolga's explicit request to
-    get this "fully designed and tested" before the fact table DDL is
-    written. table_name is interpolated directly (not a query
-    parameter, since PostgreSQL doesn't allow parameterizing
-    identifiers) -- acceptable here because it is always a hardcoded,
-    trusted constant supplied by this codebase, never external input.
+    table_name is parameterized, so one helper serves every fact table.
+    It is interpolated directly (not a query parameter, since
+    PostgreSQL doesn't allow parameterizing identifiers) -- acceptable
+    here because it is always a hardcoded, trusted constant supplied by
+    this codebase, never external input.
     """
     query = f"SELECT cargo_id, position_id FROM {table_name} WHERE shipment_id = %s"
     cursor.execute(query, (shipment_id,))
