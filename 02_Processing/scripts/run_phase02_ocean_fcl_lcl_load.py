@@ -13,8 +13,9 @@ Responsibility: loads one explicit phase2_output/ FCL/LCL CSV pair into
      ENTIRE run before a single row is touched -- never a partial
      write, matching the helper's own documented contract.
   2. A data-freshness safeguard on source_manifest_timestamp (design
-     draft Section 8): refuses to load a file whose newest
-     source_manifest_timestamp is OLDER than what's already loaded --
+     draft Section 8, ADR 021): refuses to load a file whose newest
+     source_manifest_timestamp is from an EARLIER DAY than what's already
+     loaded --
      the scenario this guards against is an accidentally stale re-run
      (e.g. after a delayed ERP export) silently overwriting fresher
      data that was already loaded. The check compares the INCOMING
@@ -23,9 +24,10 @@ Responsibility: loads one explicit phase2_output/ FCL/LCL CSV pair into
      fact table, and MAX(file_datetime) from metadata.etl_files for
      this shipment_type's last successful load (the two-tier design --
      primary source is the fact table itself, metadata.etl_files is
-     the backup/audit trail). A file whose max EQUALS the floor is
-     allowed through (a legitimate same-day re-run, e.g. after fixing
-     an obfuscation-mapping gap) -- only strictly older is refused.
+     the backup/audit trail). The comparison is by calendar day: a file
+     from the same day as the floor is allowed through whatever its time
+     of day, as often as needed (e.g. a re-run after fixing an
+     obfuscation-mapping gap). Only an earlier day is refused.
 
      Deliberately whole-file grained, not per-shipment_id: the concern
      this was asked to guard against is "the operator pointed the load
@@ -211,8 +213,9 @@ def read_csv(path: Path) -> pd.DataFrame:
 
 def check_freshness(cur, table: str, shipment_type: str, incoming_max_ts) -> None:
     """
-    Raises StaleLoadError if incoming_max_ts is older than the current
-    floor. See this module's docstring for the two-tier design.
+    Raises StaleLoadError if incoming_max_ts is from an earlier calendar
+    day than the current floor. Same-day loads and re-runs are always
+    allowed, whatever their time of day (ADR 021). See this module's docstring for the two-tier design.
     """
     cur.execute(f"SELECT MAX(source_manifest_timestamp) FROM {table}")
     (primary_floor,) = cur.fetchone()
@@ -227,10 +230,10 @@ def check_freshness(cur, table: str, shipment_type: str, incoming_max_ts) -> Non
     candidates = [ts for ts in (primary_floor, secondary_floor) if ts is not None]
     floor = max(candidates) if candidates else None
 
-    if floor is not None and incoming_max_ts < floor:
+    if floor is not None and incoming_max_ts.date() < floor.date():
         raise StaleLoadError(
             f"Refusing to load into {table}: incoming file's newest "
-            f"source_manifest_timestamp ({incoming_max_ts}) is older than "
+            f"source_manifest_timestamp ({incoming_max_ts}) is from an earlier day than "
             f"the current floor ({floor}). This file looks stale relative "
             f"to what's already loaded -- if that's genuinely expected "
             f"(e.g. reloading a deliberately older snapshot), that needs "
