@@ -160,7 +160,7 @@ class Harness:
                        "--lcl-file", str(paths["ocean LCL"])]
         env = {**os.environ, "DB_HOST": str(self.workdir), "DB_PORT": "5432",
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
-        result = subprocess.run([sys.executable, *command, "--initiated-by", "test"],
+        result = subprocess.run([sys.executable, *command, "--initiated-by", "test", "--yes"],
                                 cwd=self.workdir, env=env, capture_output=True, text=True)
         return result.returncode == 0, "from an earlier day than" in result.stderr
 

@@ -51,6 +51,7 @@ The air loader reads the Phase 1 workbook directly. No CSV export is needed.
 
 ## The Loaders
 
+- **A question before a real load.** A real load asks whether the earlier step ran (the split for ocean, Phase 0 and Phase 1 for air) and shows the file names. Only `y` continues. Enter or `n` stops before the database is touched. A rehearsal (`--dry-run`) never asks. Scripts and tests add `--yes` to skip the question.
 - **Rehearse first.** `--dry-run` runs every check, delete and insert, prints what would change, then rolls everything back. The attempt is recorded in `metadata.etl_runs` as `dry_run`.
 - **Database login.** `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`, from the environment or a local `.env` file.
 - **One transaction.** Every check runs first. A failure changes nothing and prints the reasons in plain words. `--debug` adds the Python traceback.

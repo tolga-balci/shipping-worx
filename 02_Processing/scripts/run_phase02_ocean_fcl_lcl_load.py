@@ -82,7 +82,7 @@ from dotenv import load_dotenv
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from script_help import FriendlyParser, parse_or_show_help
+from script_help import FriendlyParser, confirm_or_exit, parse_or_show_help
 from shipment_load_helpers import (
     LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
 )
@@ -188,7 +188,8 @@ OCEAN_EPILOG = """Example. Rehearse first; nothing is kept:
       --fcl-file ../phase2_output/Ocean-FCL-YYYY-MM-DD-HH-MM.csv \\
       --lcl-file ../phase2_output/Ocean-LCL-YYYY-MM-DD-HH-MM.csv --dry-run
 
-Then the real load: the same command without --dry-run.
+Then the real load: the same command without --dry-run. It first asks whether you ran
+the split, and only a y continues. Scripts and tests add --yes to skip the question.
 
 Rules
   - Use the FCL and LCL file of the same split run.
@@ -196,6 +197,32 @@ Rules
     A same-day re-run is allowed (ADR 021).
   - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
 Full run order: 07_Documentation/Run Guide.md"""
+
+
+def confirm_real_load(args: argparse.Namespace) -> None:
+    """A real load asks once whether the split ran. A rehearsal never asks."""
+    if args.dry_run:
+        return
+    from datetime import datetime
+
+    def described(path: Path) -> str:
+        if not path.exists():
+            return f"{path.name}  (file not found yet)"
+        return f"{path.name}  (saved {datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d %H:%M})"
+
+    confirm_or_exit([
+        "",
+        "This is a REAL load into the database, not a rehearsal.",
+        f"  FCL file: {described(args.fcl_file)}",
+        f"  LCL file: {described(args.lcl_file)}",
+        "",
+        "This script assumes both files were written together by",
+        "run_phase02_ocean_fcl_lcl_split.py and that you reviewed them.",
+        "Files from different split runs, or files that were never split, pollute the fact tables.",
+        "",
+        "Press y if you ran the split and reviewed both files.",
+        "Press n (or Enter) to stop, then run the split first.",
+    ], args.yes)
 
 
 def parse_args() -> argparse.Namespace:
@@ -222,6 +249,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--debug", action="store_true",
         help="After the readable failure report, also show the Python traceback.",
+    )
+    parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the question that asks whether the earlier step ran. For scripts "
+             "and tests only. A rehearsal (--dry-run) never asks.",
     )
     parser.add_argument(
         "--initiated-by", default=os.environ.get("USER", "unknown"),
@@ -395,6 +427,7 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
 def main() -> None:
     args = parse_args()
     db_config = db_config_from_env()
+    confirm_real_load(args)
 
     conn = psycopg2.connect(**db_config)
     conn.autocommit = False

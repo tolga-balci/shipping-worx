@@ -15,7 +15,9 @@ What is checked
 2. A script without arguments stops on an unknown argument: exit 2, one plain sentence.
 3. A loader started with no arguments prints the full help screen and exits 2.
 4. A loader with a missing argument says what is missing and that nothing was run.
-5. None of the above creates, changes or removes a file in the output or log folders.
+5. A real load asks whether the earlier step ran. Only "y" continues; "n", Enter and
+   no terminal all stop before the database is touched. A rehearsal never asks.
+6. None of the above creates, changes or removes a file in the output or log folders.
 
 Run: python3 test_script_help.py
 """
@@ -66,11 +68,12 @@ def snapshot() -> dict:
     return state
 
 
-def run(script: str, *args: str) -> subprocess.CompletedProcess:
+def run(script: str, *args: str, answer: str = "") -> subprocess.CompletedProcess:
+    """Start a script as a person would. `answer` is what they type at a question."""
     with tempfile.TemporaryDirectory() as workdir:
         return subprocess.run(
             [sys.executable, str(SCRIPTS / script), *args],
-            cwd=workdir, env=ENV, capture_output=True, text=True, timeout=60,
+            cwd=workdir, env=ENV, capture_output=True, text=True, timeout=60, input=answer,
         )
 
 
@@ -101,6 +104,28 @@ for script, required in LOADERS.items():
           f"{script} --dry-run only: names the missing arguments")
     check("Traceback" not in result.stderr and "psycopg2" not in result.stderr,
           f"{script} --dry-run only: no Python traceback")
+
+LOAD_ARGS = {
+    "run_phase02_ocean_fcl_lcl_load.py": ["--fcl-file", "no-such-FCL.csv", "--lcl-file", "no-such-LCL.csv"],
+    "run_phase02_air_load.py": ["--air-file", "no-such-Air.xlsx"],
+}
+EARLIER_STEP = {
+    "run_phase02_ocean_fcl_lcl_load.py": "run_phase02_ocean_fcl_lcl_split.py",
+    "run_phase02_air_load.py": "run_phase01_air_obfuscation.py",
+}
+for script, load_args in LOAD_ARGS.items():
+    for label, typed in (("n", "n\n"), ("Enter", "\n"), ("no terminal", None)):
+        result = run(script, *load_args, answer=typed or "") if typed is not None else run(script, *load_args)
+        check(result.returncode == 1, f"{script} real load, answer {label}: exit 1")
+        check("REAL load" in result.stdout and EARLIER_STEP[script] in result.stdout,
+              f"{script} real load, answer {label}: asks and names the earlier step")
+        check("Nothing was changed" in result.stderr and "Traceback" not in result.stderr
+              and "psycopg2" not in result.stderr,
+              f"{script} real load, answer {label}: stops in plain words before the database")
+    result = run(script, *load_args, "--dry-run", answer="n\n")
+    check("REAL load" not in result.stdout, f"{script} --dry-run: never asks the question")
+    result = run(script, *load_args, "--yes")
+    check("REAL load" not in result.stdout, f"{script} --yes: skips the question")
 
 check(snapshot() == before, "no file in logs/ or phase0..2_output/ was created, changed or removed")
 

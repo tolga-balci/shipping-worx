@@ -145,7 +145,7 @@ class Harness:
                "DB_NAME": "postgres", "DB_USER": "tester", "DB_PASSWORD": "unused"}
         command = [sys.executable, "run_phase02_ocean_fcl_lcl_load.py",
                    "--fcl-file", str(paths["fcl"]), "--lcl-file", str(paths["lcl"]),
-                   "--initiated-by", "test"]
+                   "--initiated-by", "test", "--yes"]
         if dry_run:
             command.append("--dry-run")
         result = subprocess.run(command, cwd=self.workdir, env=env, capture_output=True, text=True)
