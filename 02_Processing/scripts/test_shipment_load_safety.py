@@ -1,108 +1,112 @@
 """
 File: test_shipment_load_safety.py
-Standalone, manual test script for check_shipment_load_safety()
-(shipment_load_helpers.py), run against scratch.shipment_load_test
-(2026-09-18) -- a throwaway table, NOT the real fact table, which
-doesn't exist yet. This script is NOT part of the regular pipeline, is
-NOT registered anywhere, and should be deleted/archived once the real
-load script exists with its own proper test suite -- see ADR 016's
-Load-time collision detection note for the design this proves out.
 
-Requires: pip install psycopg2-binary (if not already installed --
-this is the first place this project connects to PostgreSQL directly
-from Python, rather than through psql or the MCP postgres tool).
+Scenarios for check_shipment_load_safety() (shipment_load_helpers.py), the
+shipment_id collision check of ADR 016 that both loaders call before they
+write anything.
 
-FILL IN YOUR OWN CONNECTION DETAILS BELOW before running.
+The checks run against a throwaway PostgreSQL cluster that this script
+creates in a temporary directory and deletes afterwards. It never connects
+to shipping_worx and needs no password.
 
-Exercises the three real scenarios from ADR 016's Load-time collision
-detection note:
-  1. First insert -- no existing row.
-  2. Legitimate re-load -- same shipment_id AND same (cargo_id,
-     position_id), simulating a re-run where some other field changed.
-  3. Genuine collision -- same shipment_id, DIFFERENT (cargo_id,
-     position_id) -- must be detected, and must NOT write anything.
-
-Each scenario asserts the expected LoadDecision and prints the table's
-actual state after, so a human reader can confirm both the decision
-logic AND the resulting data are correct, not just that no exception
-was raised.
+Needs PostgreSQL's initdb and pg_ctl on PATH.
+Run: python3 test_shipment_load_safety.py
 """
+
+import shutil
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 import psycopg2
 
-from shipment_load_helpers import check_shipment_load_safety, LoadDecision
+from shipment_load_helpers import LoadDecision, check_shipment_load_safety
 
-# --------------------------------------------------------------------
-# FILL IN: adjust to match your local setup.
-# --------------------------------------------------------------------
-conn = psycopg2.connect(
-    host="localhost",
-    port=5432,
-    dbname="shipping_worx",
-    user="postgres",
-    password="<YOUR PASSWORD HERE>",
-)
-conn.autocommit = True
-cur = conn.cursor()
+# Every table the loaders pass to the helper.
+TABLES = ["fact.ocean_fcl_shipments", "fact.ocean_lcl_shipments", "fact.air_shipments"]
 
-TABLE = "scratch.shipment_load_test"
+SHIPMENT_ID, CARGO_ID, POSITION_ID = 20260004700001, 47, 1
+OTHER_SHIPMENT_ID = 20260004800001
 
 
-def reset_table() -> None:
-    cur.execute(f"TRUNCATE {TABLE}")
+@contextmanager
+def throwaway_cursor():
+    """Yields a cursor on a temporary, socket-only PostgreSQL cluster."""
+    workdir = Path(tempfile.mkdtemp(prefix="shwx-safety-test-"))
+    data = workdir / "pgdata"
+    started = False
+    conn = None
+    try:
+        subprocess.run(["initdb", "-D", str(data), "-A", "trust", "-U", "tester", "-E", "UTF8"],
+                       check=True, capture_output=True)
+        subprocess.run(["pg_ctl", "-D", str(data), "-w", "-l", str(workdir / "pg.log"),
+                        "-o", f"-k {workdir} -c listen_addresses=''", "start"],
+                       check=True, capture_output=True)
+        started = True
+        conn = psycopg2.connect(host=str(workdir), dbname="postgres", user="tester")
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA fact")
+            for table in TABLES:
+                cur.execute(f"CREATE TABLE {table} (shipment_id bigint, cargo_id integer, position_id integer)")
+            yield cur
+    finally:
+        if conn:
+            conn.close()
+        if started:
+            subprocess.run(["pg_ctl", "-D", str(data), "-m", "fast", "-w", "stop"], capture_output=True)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
-def show_rows() -> None:
-    cur.execute(
-        f"SELECT shipment_id, cargo_id, position_id, some_value FROM {TABLE} ORDER BY shipment_id"
-    )
-    for row in cur.fetchall():
-        print("   ", row)
+def scenarios(cur):
+    """Yields (description, passed) for each scenario, on each table."""
+    for table in TABLES:
+        def seed(rows):
+            cur.execute(f"TRUNCATE {table}")
+            for row in rows:
+                cur.execute(f"INSERT INTO {table} VALUES (%s, %s, %s)", row)
+
+        def decide(shipment_id=SHIPMENT_ID, cargo_id=CARGO_ID, position_id=POSITION_ID):
+            return check_shipment_load_safety(cur, table, shipment_id, cargo_id, position_id)
+
+        def stored():
+            cur.execute(f"SELECT shipment_id, cargo_id, position_id FROM {table} ORDER BY 1, 2, 3")
+            return cur.fetchall()
+
+        original = (SHIPMENT_ID, CARGO_ID, POSITION_ID)
+
+        seed([])
+        yield f"{table}: empty table -> insert", decide() == LoadDecision.INSERT
+
+        seed([(OTHER_SHIPMENT_ID, 48, 1)])
+        yield f"{table}: only other shipments stored -> insert", decide() == LoadDecision.INSERT
+
+        seed([original])
+        yield f"{table}: same id, same cargo and position -> safe update", decide() == LoadDecision.SAFE_UPDATE
+
+        seed([original, original])
+        yield f"{table}: several rows of the same shipment -> safe update", decide() == LoadDecision.SAFE_UPDATE
+
+        seed([original])
+        yield f"{table}: same id, different cargo -> collision", decide(cargo_id=99) == LoadDecision.COLLISION
+
+        seed([original])
+        yield f"{table}: same id, different position -> collision", decide(position_id=2) == LoadDecision.COLLISION
+
+        seed([original])
+        decide(cargo_id=99, position_id=2)
+        yield f"{table}: the check itself writes nothing", stored() == [original]
 
 
-print("=" * 70)
-print("SCENARIO 1 -- first insert (no existing row)")
-print("=" * 70)
-reset_table()
-decision = check_shipment_load_safety(
-    cur, TABLE, shipment_id=20260104700001, cargo_id=47, position_id=1
-)
-print("Decision:", decision)
-assert decision == LoadDecision.INSERT, "FAILED -- expected INSERT"
-cur.execute(
-    f"INSERT INTO {TABLE} (shipment_id, cargo_id, position_id, booking_date, some_value) "
-    f"VALUES (%s, %s, %s, %s, %s)",
-    (20260104700001, 47, 1, "2026-01-04", "original"),
-)
-print("Table state after insert:")
-show_rows()
-print("PASSED\n")
+def main() -> int:
+    with throwaway_cursor() as cur:
+        results = list(scenarios(cur))
+    for name, passed in results:
+        print(f"{'PASS' if passed else 'FAIL'}  {name}")
+    print(f"{sum(p for _, p in results)}/{len(results)} passed")
+    return 0 if all(p for _, p in results) else 1
 
-print("=" * 70)
-print("SCENARIO 2 -- legitimate re-load (same shipment_id, same cargo_id/position_id)")
-print("=" * 70)
-decision = check_shipment_load_safety(
-    cur, TABLE, shipment_id=20260104700001, cargo_id=47, position_id=1
-)
-print("Decision:", decision)
-assert decision == LoadDecision.SAFE_UPDATE, "FAILED -- expected SAFE_UPDATE"
-cur.execute(f"UPDATE {TABLE} SET some_value = %s WHERE shipment_id = %s", ("updated", 20260104700001))
-print("Table state after update:")
-show_rows()
-print("PASSED\n")
 
-print("=" * 70)
-print("SCENARIO 3 -- genuine collision (same shipment_id, DIFFERENT cargo_id/position_id)")
-print("=" * 70)
-decision = check_shipment_load_safety(
-    cur, TABLE, shipment_id=20260104700001, cargo_id=99, position_id=2
-)
-print("Decision:", decision)
-assert decision == LoadDecision.COLLISION, "FAILED -- expected COLLISION"
-print("Correctly detected as a collision -- NOT writing. Table state unchanged:")
-show_rows()
-print("PASSED\n")
-
-print("All 3 scenarios passed.")
-cur.close()
-conn.close()
+if __name__ == "__main__":
+    raise SystemExit(main())
