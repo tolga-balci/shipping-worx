@@ -10,19 +10,17 @@ Responsibility: reads the latest Phase 1 ocean output, splits every row
 THIS SCRIPT ONLY WRITES FILES. It does not touch the database and never
 will -- loading those files into fact.ocean_fcl_shipments /
 fact.ocean_lcl_shipments is a deliberately SEPARATE script
-(run_phase02_ocean_fcl_lcl_load.py, not yet written -- DDL is still
-held), run explicitly and by hand after reviewing this step's CSV
-split-and-load into one step with no inspectable artifact in between.
+(run_phase02_ocean_fcl_lcl_load.py), run explicitly and by hand after
+reviewing this step's CSV output, so that there is never a combined
+split-and-load step with no inspectable artifact in between.
 
 INPUT (changed 2026-12-01): the newest Phase 1 ocean .xlsx, as Phase 1
 writes it -- no manual CSV export in between. "Newest" is decided by the
 run timestamp in the file name, so opening or re-saving an old file does
 not make it the newest.
 
-NOT YET WIRED INTO A REAL LOAD SCRIPT -- see container_split.py and the
-project's "fact.ocean_fcl_shipments / fact.ocean_lcl_shipments -- Design
-Draft" doc for what still needs the DDL before this becomes the real
-Phase 2 entry point.
+See container_split.py for the split rules and ADR 020 for how the
+loader replaces a shipment across both tables.
 """
 
 import re
@@ -227,9 +225,9 @@ def main() -> None:
     print(f"FCL rows written:   {len(fcl_df)}  -> {fcl_path}")
     print(f"LCL rows written:   {len(lcl_df)}  -> {lcl_path}")
     print()
-    print("Next step is manual: review these two files, then run the")
-    print("(not yet written) load script explicitly to insert them into")
-    print("fact.ocean_fcl_shipments / fact.ocean_lcl_shipments.")
+    print("Next step is manual: review these two files, then run")
+    print("run_phase02_ocean_fcl_lcl_load.py with --fcl-file and --lcl-file")
+    print("to load them into fact.ocean_fcl_shipments / fact.ocean_lcl_shipments.")
 
 
 if __name__ == "__main__":
