@@ -53,7 +53,8 @@ Writes        02_Processing/phase1_output/Air-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
 Database      Not used.
 Arguments     None. Start it with:
                   python3 run_phase01_air_obfuscation.py
-Stops when    A value has no entry in its conversion table. The column and value are
+Stops when    The newest Phase 0 file was saved before the newest source export (run
+              Phase 0 again), or a value has no entry in its conversion table. The column and value are
               written to 02_Processing/logs/pipeline-error-log.csv and no output file
               is written. Fix the conversion table (both copies), then run it again.
 Next step     python3 run_phase02_air_load.py --air-file <the Air xlsx> --dry-run
@@ -114,6 +115,21 @@ def find_latest_phase0_air_file() -> Path:
     return candidates[-1]
 
 
+def stop_if_phase0_is_out_of_date() -> None:
+    """Phase 0 must run again when a raw export arrived after it was written (SHWX-00107)."""
+    from config import SOURCE_AIR
+    from input_freshness import newest_source_export, stop_if_older
+    try:
+        source = find_latest_phase0_air_file()
+    except FileNotFoundError:
+        return  # reported inside the run, with its own message
+    stop_if_older(
+        source, newest_source_export(SOURCE_AIR),
+        what="The newest Phase 0 air file", newer_what="Newest source export",
+        earlier_step="run_phase00_air_consolidation.py",
+    )
+
+
 def write_flat_excel(df: pd.DataFrame, output_dir: Path, source_path: Path, run_timestamp: datetime) -> Path:
     """
     Writes df to {source_path.stem}-{run_timestamp}{source_path.suffix}
@@ -172,6 +188,8 @@ if __name__ == "__main__":
         apply_air_output_stage_rename,
         generate_shipment_id,
     )
+
+    stop_if_phase0_is_out_of_date()
 
     log.info("=" * 60)
     log.info(f"SHIPPINGWORX PHASE 1 -- AIR OBFUSCATION  {RUN_START.strftime('%Y-%m-%d %H:%M:%S')}")

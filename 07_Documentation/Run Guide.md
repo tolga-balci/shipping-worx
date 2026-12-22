@@ -59,6 +59,17 @@ The air loader reads the Phase 1 workbook directly. No CSV export is needed.
 - **Freshness.** A file from an earlier calendar day than the data already loaded is refused. A same-day re-run is allowed (ADR 021).
 - **Record.** Every attempt, failed and dry runs included, is recorded in `metadata.etl_runs` and `metadata.etl_files`.
 
+## Out-of-Date Inputs
+
+Each step compares the file it is about to use with the file that one was built from. If the input was saved earlier, the script stops before it does anything and names the step to run first. There is no option to continue: the earlier step is cheap, so it is run again.
+
+| Script | Input compared | With | Run first |
+|---|---|---|---|
+| `run_phase01_*_obfuscation.py` | Newest Phase 0 file | Newest source export in `incoming/` (by the date and time in its name) | The Phase 0 script of that mode |
+| `run_phase02_ocean_fcl_lcl_split.py` | Newest Phase 1 ocean file | Newest Phase 0 ocean file | `run_phase01_ocean_obfuscation.py` |
+| `run_phase02_ocean_fcl_lcl_load.py` | The FCL and LCL file | Newest Phase 1 ocean file. The two files must also carry the same date and time in their names | `run_phase02_ocean_fcl_lcl_split.py` |
+| `run_phase02_air_load.py` | The air file | Newest Phase 0 air file | `run_phase01_air_obfuscation.py` |
+
 ## When a Run Stops
 
 The pipeline fails fast and is fixed at the source, then run again. Nothing is edited by hand in an output file or in the database.
@@ -80,6 +91,7 @@ Each run writes its own timestamped log to `02_Processing/logs/`. Hard fails and
 
 ```bash
 python3 test_script_help.py          # help and argument handling, no database
+python3 test_input_freshness.py      # out-of-date input checks, no database
 python3 test_container_split.py
 python3 test_container_type_gate.py
 python3 test_shipment_load_safety.py # starts a throwaway PostgreSQL cluster

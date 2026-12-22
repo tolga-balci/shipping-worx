@@ -192,11 +192,33 @@ Then the real load: the same command without --dry-run. It first asks whether yo
 the split, and only a y continues. Scripts and tests add --yes to skip the question.
 
 Rules
-  - Use the FCL and LCL file of the same split run.
+  - Use the FCL and LCL file of the same split run (the same date and time in both names).
+  - A file saved before the newest Phase 1 ocean file is refused: run the split again.
   - A file from an earlier calendar day than the data already loaded is refused.
     A same-day re-run is allowed (ADR 021).
   - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
 Full run order: 07_Documentation/Run Guide.md"""
+
+
+def stop_if_inputs_are_out_of_date(args: argparse.Namespace) -> None:
+    """Refuse files that are not from one split run, or older than the newest Phase 1 file (SHWX-00107)."""
+    from input_freshness import describe_if_older, describe_if_pair_differs, newest_saved
+
+    problems = []
+    pair = describe_if_pair_differs(args.fcl_file.name, args.lcl_file.name)
+    if pair:
+        problems.append(pair)
+    newest_phase1 = newest_saved(Path(__file__).resolve().parents[1] / "phase1_output", "Ocean-*.xlsx")
+    for path, label in ((args.fcl_file, "FCL file"), (args.lcl_file, "LCL file")):
+        message = describe_if_older(
+            path, newest_phase1, what=f"The {label}", newer_what="Newest Phase 1 ocean file",
+            earlier_step="run_phase02_ocean_fcl_lcl_split.py",
+        )
+        if message:
+            problems.append(message)
+    if problems:
+        print("\n\n".join(problems), file=sys.stderr)
+        sys.exit(1)
 
 
 def confirm_real_load(args: argparse.Namespace) -> None:
@@ -426,6 +448,7 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
 
 def main() -> None:
     args = parse_args()
+    stop_if_inputs_are_out_of_date(args)
     db_config = db_config_from_env()
     confirm_real_load(args)
 

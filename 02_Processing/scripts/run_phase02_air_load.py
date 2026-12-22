@@ -138,10 +138,22 @@ Then the real load: the same command without --dry-run. It first asks whether yo
 Phase 0 and Phase 1 for air, and only a y continues. Scripts and tests add --yes to skip it.
 
 Rules
+  - A file saved before the newest Phase 0 air file is refused: run Phase 1 for air again.
   - A file from an earlier calendar day than the data already loaded is refused.
     A same-day re-run is allowed (ADR 021).
   - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
 Full run order: 07_Documentation/Run Guide.md"""
+
+
+def stop_if_inputs_are_out_of_date(args: argparse.Namespace) -> None:
+    """Refuse an air file that was saved before the newest Phase 0 air file (SHWX-00107)."""
+    from input_freshness import newest_saved, stop_if_older
+
+    stop_if_older(
+        args.air_file, newest_saved(Path(__file__).resolve().parents[1] / "phase0_output", "Air-*.xlsx"),
+        what="The air file", newer_what="Newest Phase 0 air file",
+        earlier_step="run_phase01_air_obfuscation.py",
+    )
 
 
 def confirm_real_load(args: argparse.Namespace) -> None:
@@ -295,6 +307,7 @@ def check_collisions(cur, df: pd.DataFrame) -> None:
 
 def main() -> None:
     args = parse_args()
+    stop_if_inputs_are_out_of_date(args)
     db_config = db_config_from_env()
     confirm_real_load(args)
 

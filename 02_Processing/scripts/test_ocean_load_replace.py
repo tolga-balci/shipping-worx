@@ -105,7 +105,7 @@ class Harness:
         self.conn.autocommit = True
         self.cur = self.conn.cursor()
         self.cur.execute(schema_sql())
-        for name in ("run_phase02_ocean_fcl_lcl_load.py", "shipment_load_helpers.py", "script_help.py"):
+        for name in ("run_phase02_ocean_fcl_lcl_load.py", "shipment_load_helpers.py", "script_help.py", "input_freshness.py"):
             shutil.copy(SCRIPTS / name, workdir / name)
 
     def stop(self):

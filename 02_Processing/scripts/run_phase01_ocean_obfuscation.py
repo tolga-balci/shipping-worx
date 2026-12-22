@@ -71,7 +71,8 @@ Writes        02_Processing/phase1_output/Ocean-YYYYMMDD-YYYY-MM-DD-HH-MM.xlsx
 Database      Not used.
 Arguments     None. Start it with:
                   python3 run_phase01_ocean_obfuscation.py
-Stops when    A value has no entry in its conversion table. The column and value are
+Stops when    The newest Phase 0 file was saved before the newest source export (run
+              Phase 0 again), or a value has no entry in its conversion table. The column and value are
               written to 02_Processing/logs/pipeline-error-log.csv and no output file
               is written. Fix the conversion table (both copies), then run it again.
 Next step     python3 run_phase02_ocean_fcl_lcl_split.py
@@ -133,6 +134,21 @@ def find_latest_phase0_ocean_file() -> Path:
             f"Run Phase 0 first."
         )
     return candidates[-1]
+
+
+def stop_if_phase0_is_out_of_date() -> None:
+    """Phase 0 must run again when a raw export arrived after it was written (SHWX-00107)."""
+    from config import SOURCE_OCEAN
+    from input_freshness import newest_source_export, stop_if_older
+    try:
+        source = find_latest_phase0_ocean_file()
+    except FileNotFoundError:
+        return  # reported inside the run, with its own message
+    stop_if_older(
+        source, newest_source_export(SOURCE_OCEAN),
+        what="The newest Phase 0 ocean file", newer_what="Newest source export",
+        earlier_step="run_phase00_ocean_consolidation.py",
+    )
 
 
 def check_container_type_warnings(df: pd.DataFrame, log) -> list[str]:
@@ -272,6 +288,8 @@ if __name__ == "__main__":
     # in the run log, not just the terminal -- matches Phase 0's pattern
     # of deferring engine imports until logging is live.
     from obfuscation_engine import OBFUSCATION_STEPS, ObfuscationValidationError, apply_output_stage_rename, generate_shipment_id
+
+    stop_if_phase0_is_out_of_date()
 
     log.info("=" * 60)
     log.info(f"SHIPPINGWORX PHASE 1 -- OCEAN OBFUSCATION  {RUN_START.strftime('%Y-%m-%d %H:%M:%S')}")
