@@ -1,0 +1,11 @@
+{
+  "name": "Shipping-Worx Harbour",
+  "dataColors": ["#1F5FA8", "#12A0A0", "#C98412", "#E30A17", "#D80621", "#00008B"],
+  "background": "#FFFFFF",
+  "secondaryBackground": "#F3F5F7",
+  "foreground": "#4A5560",
+  "tableAccent": "#0B2E4F",
+  "good": "#3A9D5D",
+  "neutral": "#6B7480",
+  "bad": "#9E1B32"
+}
