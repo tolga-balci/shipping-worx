@@ -372,9 +372,10 @@ def main() -> None:
             (run_id, args.air_file.name, incoming_max_ts, SHIPMENT_TYPE, "success", len(df)),
         )
 
+        verbs = ("would delete", "would insert") if args.dry_run else ("deleted", "inserted")
         print(
-            f"{TABLE}: deleted {deleted} existing row(s) for "
-            f"{len(shipment_ids)} shipment_id(s), inserted {len(rows)} row(s) "
+            f"{TABLE}: {verbs[0]} {deleted} existing row(s) for "
+            f"{len(shipment_ids)} shipment_id(s), {verbs[1]} {len(rows)} row(s) "
             f"from {args.air_file.name}"
             + (f" ({len(full_df) - len(df)} row(s) without a shipment_key not loaded)" if len(full_df) != len(df) else "")
             + "."

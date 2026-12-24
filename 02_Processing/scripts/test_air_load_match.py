@@ -124,6 +124,14 @@ def scenarios(h: AirHarness):
     ok = h.air_load([A, NO_KEY], dry_run=True)
     yield "air: a dry run lists rows without a key and changes nothing", (
         ok and h.ids() == [a] and "NOT loaded" in h.output and h.runs() == [("dry_run", True)])
+    yield "air: a dry run says would delete and would insert, never deleted or inserted", (
+        "would delete" in h.output and "would insert" in h.output
+        and " deleted " not in h.output and " inserted " not in h.output)
+
+    h.seed([A])
+    ok = h.air_load([A])
+    yield "air: a real load says deleted and inserted", (
+        ok and "deleted 1" in h.output and "inserted 1" in h.output and "would" not in h.output)
 
 
 def main() -> int:
