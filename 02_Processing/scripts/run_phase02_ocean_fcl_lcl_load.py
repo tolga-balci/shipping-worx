@@ -84,7 +84,8 @@ from psycopg2.extras import execute_values
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from script_help import FriendlyParser, confirm_or_exit, parse_or_show_help
 from shipment_load_helpers import (
-    LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
+    LoadDecision, LoadRefused, check_shipment_load_safety, drop_rows_without_key, explain_failure,
+    find_data_problems, find_unmatched_stored,
 )
 
 FCL_TABLE = "fact.ocean_fcl_shipments"
@@ -194,6 +195,11 @@ the split, and only a y continues. Scripts and tests add --yes to skip the quest
 Rules
   - Use the FCL and LCL file of the same split run (the same date and time in both names).
   - A file saved before the newest Phase 1 ocean file is refused: run the split again.
+  - A row without a shipment_key is not loaded. The load lists it in plain words.
+  - A stored shipment that has no match in the new file(s) stops the load, a dry run
+    too, and every such shipment is listed with the reason. Two shipments match when the
+    booking year, the shipment_key and the cargo number are all equal. There is no way
+    past this stop: fix the source data and run the pipeline again.
   - A file from an earlier calendar day than the data already loaded is refused.
     A same-day re-run is allowed (ADR 021).
   - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
@@ -393,11 +399,22 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
         (fcl_path, FCL_TABLE, FCL_COLUMNS, FCL_COLUMN_TYPES, "ocean_fcl"),
         (lcl_path, LCL_TABLE, LCL_COLUMNS, LCL_COLUMN_TYPES, "ocean_lcl"),
     ]
-    frames = [read_csv(path) for path, *_ in targets]
+    full_frames = [read_csv(path) for path, *_ in targets]
+
+    # 0. Rows without a shipment_key are not loaded: they cannot be matched to a
+    #    stored shipment (ADR 020, section 7). They are listed, never silent.
+    frames, no_key_ids = [], set()
+    for df, (path, *_rest) in zip(full_frames, targets):
+        kept, dropped, notice = drop_rows_without_key(df, path.name)
+        frames.append(kept)
+        no_key_ids |= {int(i) for i in dropped["shipment_id"]}
+        if notice:
+            print(notice)
+    no_key_ids -= {int(i) for df in frames for i in df["shipment_id"]}
 
     # 1. Checks -- nothing has been written yet.
     max_timestamps = []
-    for df, (_, table, _, _, shipment_type) in zip(frames, targets):
+    for df, (_, table, _, _, shipment_type) in zip(full_frames, targets):
         incoming_max_ts = pd.to_datetime(df["source_manifest_timestamp"]).max()
         check_freshness(cur, table, shipment_type, incoming_max_ts)
         max_timestamps.append(incoming_max_ts)
@@ -408,12 +425,18 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
     problems = []
     for df, (_, table, columns, _, _) in zip(frames, targets):
         problems += find_data_problems(cur, table, df, columns)
+
+    # A stored shipment with no match in the new files stops the load, in a dry
+    # run exactly as in a real one (ADR 020, section 7).
+    unmatched, replaced_ids = find_unmatched_stored(cur, [t[1] for t in targets], frames, no_key_ids)
+    problems += unmatched
     if problems:
         raise LoadRefused(problems)
 
-    # 2. Delete the union of both files' shipment_ids from both tables.
+    # 2. Delete the union of both files' shipment_ids from both tables, plus the
+    #    stored shipments that a new shipment replaces under a new position number.
     shipment_ids = sorted(
-        {int(i) for df in frames for i in df["shipment_id"].unique()}
+        {int(i) for df in frames for i in df["shipment_id"].unique()} | set(replaced_ids)
     )
     deleted = {}
     for _, table, *_ in targets:
@@ -429,7 +452,8 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
             for _, row in df.iterrows()
         ]
         col_list = ", ".join(columns)
-        execute_values(cur, f"INSERT INTO {table} ({col_list}) VALUES %s", rows)
+        if rows:
+            execute_values(cur, f"INSERT INTO {table} ({col_list}) VALUES %s", rows)
 
         cur.execute(
             "INSERT INTO metadata.etl_files "
@@ -439,10 +463,13 @@ def load_pair(cur, fcl_path: Path, lcl_path: Path, run_id: int, dry_run: bool = 
         )
 
         verbs = ("would delete", "would insert") if dry_run else ("deleted", "inserted")
+        not_loaded = len(full_frames[0 if table == FCL_TABLE else 1]) - len(df)
         print(
             f"{table}: {verbs[0]} {deleted[table]} existing row(s) for "
             f"{len(shipment_ids)} shipment_id(s) across both files, "
-            f"{verbs[1]} {len(rows)} row(s) from {path.name}."
+            f"{verbs[1]} {len(rows)} row(s) from {path.name}"
+            + (f" ({not_loaded} row(s) without a shipment_key not loaded)" if not_loaded else "")
+            + "."
         )
 
 

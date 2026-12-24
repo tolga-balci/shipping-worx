@@ -40,10 +40,15 @@ TEXT_COLUMNS = [
 ]
 TIME_COLUMNS = ["booking_date", "feeder_sail_date", "source_manifest_timestamp"]
 
-# Three synthetic shipments: (shipment_id, cargo_id, position_id)
+# Synthetic shipments: (shipment_id, cargo_id, position_id[, shipment_key]).
+# The key defaults to "x". None means an empty key.
 A = (20260000100001, 1, 1)
 B = (20260000200002, 2, 2)
 BYSTANDER = (20260000900009, 9, 9)
+A_NEW_POSITION = (20260000100002, 1, 2)          # same year, key and cargo number as A
+A_NEW_KEY = (20260000100002, 1, 2, "y")          # same year and cargo number as A, other key and position
+A_2025 = (20250000100001, 1, 1)                  # cargo number 1 of the year before
+NO_KEY = (20260000500005, 5, 5, None)
 
 OLD, NEW = "2026-01-01 07:00:00", "2026-02-01 07:00:00"
 
@@ -51,9 +56,11 @@ OLD, NEW = "2026-01-01 07:00:00", "2026-02-01 07:00:00"
 def frame(shipments, table, timestamp=NEW):
     """A loader input frame with one row per shipment, filled with dummy values."""
     rows = []
-    for shipment_id, cargo_id, position_id in shipments:
+    for shipment_id, cargo_id, position_id, *key in shipments:
         row = {c: 1 for c in INT_COLUMNS}
         row.update({c: "x" for c in TEXT_COLUMNS})
+        if key:
+            row["shipment_key"] = key[0]
         row.update({c: timestamp for c in TIME_COLUMNS})
         row.update(shipment_id=shipment_id, cargo_id=cargo_id, position_id=position_id)
         row["container_count"] = 1 if table == FCL else 0.5
@@ -116,7 +123,7 @@ class Harness:
         self.cur.execute(f"TRUNCATE {FCL}, {LCL}, metadata.etl_files, metadata.etl_runs")
         for table, shipments in ((FCL, fcl), (LCL, lcl)):
             df = frame(shipments, table, OLD)
-            for row in df.astype(object).itertuples(index=False):
+            for row in df.astype(object).where(df.notna(), None).itertuples(index=False):
                 marks = ", ".join(["%s"] * len(df.columns))
                 self.cur.execute(f"INSERT INTO {table} ({', '.join(df.columns)}) VALUES ({marks})", tuple(row))
 
@@ -163,11 +170,11 @@ def scenarios(h: Harness):
     other_identity = (A[0], 77, 77)  # same shipment_id as A, different cargo/position
 
     h.seed(fcl=[A, BYSTANDER])
-    ok = h.load(fcl=[B], lcl=[A])
+    ok = h.load(fcl=[B, BYSTANDER], lcl=[A])
     yield "FCL to LCL: no row left behind in FCL", ok and h.ids(FCL) == [b, z] and h.ids(LCL) == [a]
 
     h.seed(lcl=[A, BYSTANDER])
-    ok = h.load(fcl=[A], lcl=[B])
+    ok = h.load(fcl=[A], lcl=[B, BYSTANDER])
     yield "LCL to FCL: no row left behind in LCL", ok and h.ids(FCL) == [a] and h.ids(LCL) == [b, z]
 
     h.seed(fcl=[A], lcl=[A])
@@ -182,9 +189,6 @@ def scenarios(h: Harness):
     ok = h.load(fcl=[A], lcl=[A])
     yield "new mixed shipment is inserted into both", ok and h.ids(FCL) == [a] and h.ids(LCL) == [a]
 
-    h.seed(fcl=[BYSTANDER], lcl=[BYSTANDER])
-    ok = h.load(fcl=[A], lcl=[B])
-    yield "shipments absent from both files are untouched", ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b, z]
 
     h.seed(lcl=[A])
     ok = h.load(fcl=[other_identity], lcl=[B])
@@ -200,12 +204,12 @@ def scenarios(h: Harness):
 
     # --- --dry-run (SHWX-00093) ---
     h.seed(fcl=[A, BYSTANDER], lcl=[B])
-    ok = h.load(fcl=[B], lcl=[A], dry_run=True)
+    ok = h.load(fcl=[B, BYSTANDER], lcl=[A], dry_run=True)
     yield "dry run changes no fact row", ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b]
     yield "dry run keeps its run record and no etl_files row", h.runs() == [("dry_run", True)] and h.file_rows() == 0
     yield "dry run reports what it would do", "would delete" in h.output and "would insert" in h.output and "DRY RUN" in h.output
 
-    ok = h.load(fcl=[B], lcl=[A])
+    ok = h.load(fcl=[B, BYSTANDER], lcl=[A])
     yield "a real load right after a dry run commits", ok and h.ids(FCL) == [b, z] and h.ids(LCL) == [a] and h.file_rows() == 2
 
     h.seed(lcl=[A])
@@ -249,6 +253,61 @@ def scenarios(h: Harness):
     h.seed(lcl=[A])
     ok = h.load(fcl=[other_identity], lcl=[B])
     yield "a collision fails with a plain reason, no traceback", not ok and "collision" in h.errors and "Traceback" not in h.errors
+
+    # --- a stored shipment with no match stops the load; rows without a key are not loaded
+    #     (SHWX-00105, ADR 020 section 7) ---
+    def reasons(errors):
+        """The numbered reason lines of a failure report: the part both a real load and a dry run print."""
+        return [line.strip() for line in errors.splitlines() if line.strip()[:2] in tuple(f"{n}." for n in range(1, 10))]
+
+    h.seed(fcl=[A, BYSTANDER], lcl=[B])
+    ok = h.load(fcl=[A], lcl=[B])
+    real_reasons = reasons(h.errors)
+    yield "a stored shipment missing from both files stops the load, nothing changes", (
+        not ok and h.ids(FCL) == [a, z] and h.ids(LCL) == [b] and h.runs() == [("failed", False)])
+    yield "the report names the shipment, its identity, the table and the match rule", (
+        "no match in the new file" in h.errors and str(z) in h.errors and "cargo number 9" in h.errors
+        and "booking year 2026" in h.errors and "fact.ocean_fcl_shipments" in h.errors
+        and "booking year, the shipment_key and the cargo number" in h.errors
+        and "no way to continue" in h.errors and "Traceback" not in h.errors)
+
+    h.seed(fcl=[A, BYSTANDER], lcl=[B])
+    ok = h.load(fcl=[A], lcl=[B], dry_run=True)
+    yield "a dry run stops the same way and is recorded as failed", (
+        not ok and h.runs() == [("failed", True)] and h.ids(FCL) == [a, z]
+        and reasons(h.errors) == real_reasons)
+
+    h.seed(fcl=[A])
+    ok = h.load(fcl=[A_NEW_POSITION], lcl=[B])
+    yield "a shipment with a new position and the same year, key and cargo number replaces the stored one", (
+        ok and h.ids(FCL) == [A_NEW_POSITION[0]] and h.ids(LCL) == [b])
+
+    h.seed(fcl=[A])
+    ok = h.load(fcl=[A_NEW_KEY], lcl=[B])
+    yield "a new position and a new key cannot be matched: the load stops and says which part differs", (
+        not ok and h.ids(FCL) == [a] and "same booking year and cargo number" in h.errors
+        and "only the shipment_key differs" in h.errors)
+
+    h.seed(fcl=[A_2025])
+    ok = h.load(fcl=[A], lcl=[B])
+    yield "a reused cargo number in a new booking year is not merged with the old shipment", (
+        not ok and h.ids(FCL) == [A_2025[0]] and "only the booking year differs" in h.errors)
+
+    h.seed(fcl=[A])
+    ok = h.load(fcl=[A, NO_KEY], lcl=[B])
+    yield "a row without a shipment_key is not loaded and is listed", (
+        ok and h.ids(FCL) == [a] and "no shipment_key" in h.output and str(NO_KEY[0]) in h.output
+        and "NOT loaded" in h.output and "not loaded" in h.output)
+
+    h.seed(fcl=[NO_KEY])
+    ok = h.load(fcl=[A, NO_KEY], lcl=[B])
+    yield "a stored shipment whose new row has no key stops the load and says so", (
+        not ok and h.ids(FCL) == [NO_KEY[0]] and "without a shipment_key" in h.errors)
+
+    h.seed(fcl=[A], lcl=[B])
+    ok = h.load(fcl=[A, NO_KEY], lcl=[B, NO_KEY], dry_run=True)
+    yield "a dry run lists rows without a key and changes nothing", (
+        ok and h.ids(FCL) == [a] and h.ids(LCL) == [b] and "NOT loaded" in h.output)
 
 
 def main() -> int:
