@@ -43,6 +43,35 @@ Cost: these 20 shipments (about 0.8% of 2,572) are not in the fact tables until 
 
 The air dry run printed "deleted" and "inserted" where the ocean one says "would delete" and "would insert". Logged as SHWX-00113 and fixed in a separate pull request.
 
+## SHWX-00119: Power BI Colour Palette
+
+A colour palette for the Power BI report was proposed, checked for colour blindness and logged as SHWX-00119, a child of SHWX-00068, and applied to the report as a theme.
+
+| Role | Hex |
+|---|---|
+| Ocean FCL | `#1F5FA8` |
+| Ocean LCL | `#12A0A0` |
+| Air | `#C98412` |
+| Banner and headers | `#0B2E4F` |
+| Text | `#4A5560` |
+| Neutral status | `#6B7480` |
+| Page background | `#F3F5F7` |
+| Cards | `#FFFFFF` |
+| Good | `#3A9D5D` |
+| Bad | `#9E1B32` |
+
+The first proposal failed the check on good against bad (green and red), so both status colours and the three series colours were changed. On a white background the revised series colours pass, and so does good against bad. Status colours must not share a chart with series colours and need an icon or text. The neutral colour, the page background and text contrast were not tested. The theme file is `06_Datasets/PowerBI Theme/Shipping-Worx Theme.json`.
+
+Three flag colours were added to the theme afterwards, for the region columns:
+
+| Region | Flag colour | Hex |
+|---|---|---|
+| TUR | Turkey red | `#E30A17` |
+| CAN | Canada red | `#D80621` |
+| AUS | Australia blue | `#00008B` |
+
+The two reds cannot be told apart (ΔE 2.4, at least 15 needed), so they are not to share a chart without the region code as a label. Both are also close in meaning to the red used for Bad.
+
 ## Open Items
 
-Open tickets: SHWX-00062 (deferred until just before the Power BI work), 00067 (recurring restore drills), 00068 (plan the Power BI reporting layer) and 00113 (air dry-run wording, pull request open). Not decided: pruning old local `shwx-*` branches. The tracker is the source of truth.
+Open tickets: SHWX-00067 (recurring restore drills) and 00068 (parent ticket for the Power BI work). Not decided: pruning old local `shwx-*` branches. The tracker is the source of truth.
