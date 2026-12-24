@@ -4,7 +4,9 @@ Layer: 02_Processing / Load-step helper (Phase 2)
 Responsibility: shipment_id collision-safety check, per ADR 016's
                 Load-time collision detection note (added 2026-09-09),
                 and the readable failure report both loaders print
-                (find_data_problems, explain_failure; SHWX-00102).
+                (find_data_problems, explain_failure; SHWX-00102), rows without a
+                shipment_key and stored shipments with no match in the new files
+                (drop_rows_without_key, find_unmatched_stored; SHWX-00105, ADR 020 section 7).
 
 Used by both loaders, run_phase02_ocean_fcl_lcl_load.py (against both
 ocean tables, ADR 020) and run_phase02_air_load.py. The module works
@@ -171,6 +173,138 @@ def find_data_problems(cursor, table_name: str, df, columns: list[str]) -> list[
             )
 
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Rows without a shipment_key, and stored shipments with no match in the new
+# files (ADR 020, section 7; SHWX-00105)
+#
+# A load replaces only the shipments named in its files, so a stored shipment
+# that is missing from a newer export used to stay behind unnoticed. Now:
+#   1. drop_rows_without_key() leaves rows with an empty shipment_key out of the
+#      load and describes them in plain words. Such a row cannot be matched.
+#   2. find_unmatched_stored() compares what is stored with what is about to be
+#      loaded and returns one reason per stored shipment that has no match, so
+#      the load stops with all of them listed. It is READ-ONLY.
+#
+# Two shipments match when the booking year, the shipment_key and the cargo
+# number are all equal. A shipment_id that is in the new files matches by
+# itself (that is the ordinary replace of ADR 020).
+# ---------------------------------------------------------------------------
+
+YEAR_DIVISOR = 10 ** 10          # shipment_id = year * 10^10 + cargo_id * 10^5 + position_id (ADR 016)
+MAX_UNMATCHED_SHOWN = 25
+
+
+def _key_text(value) -> str:
+    """The shipment_key of a cell as comparable text; empty or missing -> ''."""
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    return _as_key(value).strip()
+
+
+def drop_rows_without_key(df, file_name: str):
+    """
+    Splits df into (rows with a shipment_key, rows without, notice).
+    notice is one plain sentence, or "" when every row has a key. Never raises.
+    """
+    empty = df["shipment_key"].map(lambda value: _key_text(value) == "")
+    kept, dropped = df[~empty], df[empty]
+    if dropped.empty:
+        return kept, dropped, ""
+    ids = sorted({str(int(i)) for i in dropped["shipment_id"]})
+    notice = (
+        f"{file_name}: {len(dropped)} row(s) of {len(ids)} shipment(s) have no shipment_key and "
+        f"are NOT loaded, because a shipment without a key cannot be matched to a stored one "
+        f"(shipment_id: {_shown(ids)})."
+    )
+    return kept, dropped, notice
+
+
+def find_unmatched_stored(cur, tables: list[str], frames: list, no_key_ids: set[int]):
+    """
+    READ-ONLY. Returns (reasons, replaced_ids).
+
+    reasons      one plain-language line per problem; empty when every stored
+                 shipment is matched. The first line states the rule and the
+                 next step, then one line per unmatched stored shipment.
+    replaced_ids stored shipment_ids that a new shipment replaces under a new
+                 position number (same booking year, shipment_key and cargo
+                 number). The caller deletes them with the rest.
+
+    frames are the incoming rows that WILL be loaded (rows without a key already
+    removed). no_key_ids are the shipment_ids of the rows that were removed, so
+    the report can say why a stored shipment is not matched.
+    """
+    incoming = {}                                   # shipment_id -> (year, cargo, position, key)
+    for df in frames:
+        for sid, cargo, position, key in zip(df["shipment_id"], df["cargo_id"], df["position_id"], df["shipment_key"]):
+            incoming.setdefault(int(sid), (int(sid) // YEAR_DIVISOR, int(cargo), int(position), _key_text(key)))
+
+    by_triple = {(y, k, c): sid for sid, (y, c, _, k) in incoming.items()}
+    by_year_cargo = {(y, c): sid for sid, (y, c, _, k) in incoming.items()}
+    by_year_key = {(y, k): sid for sid, (y, c, _, k) in incoming.items()}
+    by_cargo_key = {(c, k): sid for sid, (y, c, _, k) in incoming.items()}
+
+    union = " UNION ALL ".join(
+        f"SELECT shipment_id, cargo_id, position_id, shipment_key, source_manifest_timestamp, "
+        f"'{table}' AS tbl FROM {table}" for table in tables
+    )
+    cur.execute(
+        "SELECT shipment_id, max(cargo_id), max(position_id), max(coalesce(btrim(shipment_key), '')), "
+        "max(source_manifest_timestamp), string_agg(DISTINCT tbl, ' and ' ORDER BY tbl) "
+        f"FROM ({union}) s GROUP BY shipment_id ORDER BY shipment_id"
+    )
+
+    replaced_ids: list[int] = []
+    details: list[str] = []
+    for sid, cargo, position, key, loaded_ts, where in cur.fetchall():
+        sid = int(sid)
+        if sid in incoming:
+            continue                                # same shipment_id: the ordinary replace
+        year = sid // YEAR_DIVISOR
+        if key and (year, key, int(cargo)) in by_triple:
+            replaced_ids.append(sid)                # same shipment under a new position number
+            continue
+
+        who = (
+            f"shipment_id {sid} (booking year {year}, cargo number {cargo}, position {position}, "
+            f"shipment_key {key or 'none'}) in {where}, last loaded from the export of "
+            f"{loaded_ts:%Y-%m-%d}: "
+        )
+        if sid in no_key_ids:
+            why = "the new file has this shipment but without a shipment_key, so its rows are not loaded."
+        elif (year, int(cargo)) in by_year_cargo:
+            other = by_year_cargo[(year, int(cargo))]
+            why = (f"the new file(s) hold shipment_id {other} with the same booking year and cargo number "
+                   f"but shipment_key {incoming[other][3]}: only the shipment_key differs.")
+        elif key and (year, key) in by_year_key:
+            other = by_year_key[(year, key)]
+            why = (f"the new file(s) hold shipment_id {other} with the same booking year and shipment_key "
+                   f"but cargo number {incoming[other][1]}: only the cargo number differs.")
+        elif key and (int(cargo), key) in by_cargo_key:
+            other = by_cargo_key[(int(cargo), key)]
+            why = (f"the new file(s) hold shipment_id {other} with the same cargo number and shipment_key "
+                   f"but booking year {incoming[other][0]}: only the booking year differs.")
+        elif not key:
+            why = "it has no shipment_key, so it cannot be matched, and its shipment_id is not in the new file(s)."
+        else:
+            why = ("nothing in the new file(s) has the same booking year, shipment_key or cargo number: "
+                   "the shipment left the export, or Phase 0 dropped it.")
+        details.append(who + why)
+
+    if not details:
+        return [], replaced_ids
+
+    shown = details[:MAX_UNMATCHED_SHOWN]
+    if len(details) > MAX_UNMATCHED_SHOWN:
+        shown.append(f"... and {len(details) - MAX_UNMATCHED_SHOWN} more stored shipment(s) without a match.")
+    header = (
+        f"{len(details)} stored shipment(s) have no match in the new file(s). Two shipments match when the "
+        f"booking year, the shipment_key and the cargo number are all equal. Nothing was changed. "
+        f"Fix the source data and run the pipeline again; there is no way to continue past this stop."
+    )
+    return [header] + shown, replaced_ids
 
 
 def explain_failure(exc: BaseException) -> list[str]:

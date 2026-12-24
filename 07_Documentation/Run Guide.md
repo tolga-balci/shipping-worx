@@ -55,7 +55,9 @@ The air loader reads the Phase 1 workbook directly. No CSV export is needed.
 - **Rehearse first.** `--dry-run` runs every check, delete and insert, prints what would change, then rolls everything back. The attempt is recorded in `metadata.etl_runs` as `dry_run`.
 - **Database login.** `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`, from the environment or a local `.env` file.
 - **One transaction.** Every check runs first. A failure changes nothing and prints the reasons in plain words. `--debug` adds the Python traceback.
-- **Replacement.** Every `shipment_id` named in the files is deleted from both ocean tables before the insert, so a shipment moves cleanly between FCL and LCL (ADR 020). A shipment that is missing from a newer file is not removed.
+- **Replacement.** Every `shipment_id` named in the files is deleted from both ocean tables before the insert, so a shipment moves cleanly between FCL and LCL (ADR 020). A new shipment with the same booking year, `shipment_key` and cargo number as a stored one replaces it, even under a new position number.
+- **Rows without a `shipment_key`.** They are not loaded, and the load lists them (ADR 020, section 7).
+- **A stored shipment with no match.** A stored shipment that is in none of the new files stops the load. A dry run stops the same way. The message lists every such shipment with its identity, the table, the closest shipment in the new files and which of the three parts (booking year, `shipment_key`, cargo number) differ. There is no way past this stop: the source data is fixed and the pipeline run again (SHWX-00105).
 - **Freshness.** A file from an earlier calendar day than the data already loaded is refused. A same-day re-run is allowed (ADR 021).
 - **Record.** Every attempt, failed and dry runs included, is recorded in `metadata.etl_runs` and `metadata.etl_files`.
 
@@ -79,7 +81,7 @@ The pipeline fails fast and is fixed at the source, then run again. Nothing is e
 | Phase 0 | Missing or unexpected source columns, or a positive container count without a container type (ADR 019) | The run log and `pipeline-error-log.csv` in `02_Processing/logs/` |
 | Phase 1 | A value with no entry in its conversion table | `pipeline-error-log.csv`, with the column and value. Fix the conversion table in both copies, then run again |
 | Split | A container type without a known container code | The message on screen |
-| Load | A failed check on the files or the database | The message on screen, and the notes of the run in `metadata.etl_runs` |
+| Load | A failed check on the files or the database, or a stored shipment with no match in the new files | The message on screen, and the notes of the run in `metadata.etl_runs` |
 
 A one-off correction of loaded data is written as a numbered SQL script in `03_Database/Procedures/`. The project owner runs it in the pgAdmin Query Tool and checks the result before committing.
 
@@ -98,6 +100,7 @@ python3 test_container_type_gate.py
 python3 test_shipment_load_safety.py # starts a throwaway PostgreSQL cluster
 python3 test_ocean_load_replace.py   # starts a throwaway PostgreSQL cluster
 python3 test_load_freshness.py       # starts a throwaway PostgreSQL cluster
+python3 test_air_load_match.py       # starts a throwaway PostgreSQL cluster
 ```
 
 The cluster tests need `initdb` and `pg_ctl`. They never connect to `shipping_worx`.

@@ -58,7 +58,8 @@ from psycopg2.extras import execute_values
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from script_help import FriendlyParser, confirm_or_exit, parse_or_show_help
 from shipment_load_helpers import (
-    LoadDecision, LoadRefused, check_shipment_load_safety, explain_failure, find_data_problems,
+    LoadDecision, LoadRefused, check_shipment_load_safety, drop_rows_without_key, explain_failure,
+    find_data_problems, find_unmatched_stored,
 )
 
 TABLE = "fact.air_shipments"
@@ -139,6 +140,11 @@ Phase 0 and Phase 1 for air, and only a y continues. Scripts and tests add --yes
 
 Rules
   - A file saved before the newest Phase 0 air file is refused: run Phase 1 for air again.
+  - A row without a shipment_key is not loaded. The load lists it in plain words.
+  - A stored shipment that has no match in the new file(s) stops the load, a dry run
+    too, and every such shipment is listed with the reason. Two shipments match when the
+    booking year, the shipment_key and the cargo number are all equal. There is no way
+    past this stop: fix the source data and run the pipeline again.
   - A file from an earlier calendar day than the data already loaded is refused.
     A same-day re-run is allowed (ADR 021).
   - Every attempt, failed and dry runs included, is recorded in metadata.etl_runs.
@@ -324,18 +330,29 @@ def main() -> None:
     conn.commit()
 
     try:
-        df = read_phase1_xlsx(args.air_file)
-
-        incoming_max_ts = pd.to_datetime(df["source_manifest_timestamp"]).max()
+        full_df = read_phase1_xlsx(args.air_file)
+        incoming_max_ts = pd.to_datetime(full_df["source_manifest_timestamp"]).max()
         check_freshness(cur, incoming_max_ts)
+
+        # Rows without a shipment_key are not loaded: they cannot be matched to a
+        # stored shipment (ADR 020, section 7). They are listed, never silent.
+        df, dropped, notice = drop_rows_without_key(full_df, args.air_file.name)
+        if notice:
+            print(notice)
+        no_key_ids = {int(i) for i in dropped["shipment_id"]} - {int(i) for i in df["shipment_id"]}
+
         check_collisions(cur, df)
 
-        # All data problems in plain words, before anything is written.
+        # All data problems in plain words, before anything is written. A stored
+        # shipment with no match in the new file stops the load, in a dry run
+        # exactly as in a real one (ADR 020, section 7).
         problems = find_data_problems(cur, TABLE, df, COLUMNS)
+        unmatched, replaced_ids = find_unmatched_stored(cur, [TABLE], [df], no_key_ids)
+        problems += unmatched
         if problems:
             raise LoadRefused(problems)
 
-        shipment_ids = df["shipment_id"].astype(int).unique().tolist()
+        shipment_ids = sorted({int(i) for i in df["shipment_id"]} | set(replaced_ids))
 
         cur.execute(f"DELETE FROM {TABLE} WHERE shipment_id = ANY(%s)", (shipment_ids,))
         deleted = cur.rowcount
@@ -345,7 +362,8 @@ def main() -> None:
             for _, row in df.iterrows()
         ]
         col_list = ", ".join(COLUMNS)
-        execute_values(cur, f"INSERT INTO {TABLE} ({col_list}) VALUES %s", rows)
+        if rows:
+            execute_values(cur, f"INSERT INTO {TABLE} ({col_list}) VALUES %s", rows)
 
         cur.execute(
             "INSERT INTO metadata.etl_files "
@@ -357,7 +375,9 @@ def main() -> None:
         print(
             f"{TABLE}: deleted {deleted} existing row(s) for "
             f"{len(shipment_ids)} shipment_id(s), inserted {len(rows)} row(s) "
-            f"from {args.air_file.name}."
+            f"from {args.air_file.name}"
+            + (f" ({len(full_df) - len(df)} row(s) without a shipment_key not loaded)" if len(full_df) != len(df) else "")
+            + "."
         )
 
         if args.dry_run:
